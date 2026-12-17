@@ -38,6 +38,40 @@ authorized targets and flags untrusted CAs. Connections to an untrusted CA
 stop before certificate issuance. Without pins, the authenticated gateway
 supplies the trusted CAs.
 
+## Current permissions
+
+`status` reports the current role from the gateway. The original enrollment
+mode and local device identity stay unchanged when an administrator changes
+this role. Older gateways that omit the role use the original mode.
+
+| Role | Access while active |
+| --- | --- |
+| `client` | Initiate connections to granted targets |
+| `target` | Receive connections only |
+| `both` | Initiate and receive connections |
+| `off` | Paused |
+
+An active target reassigned to `both` or `client` can use `list`, `doctor`
+and `go` with its original device identity. The approved target list still
+controls where it can connect.
+
+## Request client access from an imported Linux target
+
+For the first enrollment under a local Linux user, supply the exact imported
+target name. Run this as the user who will initiate connections, without sudo.
+
+```sh
+python3 baogate.py --server https://gateway.example.org join --attach build-host
+```
+
+The client signs a new client application with that user's device key. It
+includes only the public host key from `/etc/ssh/ssh_host_ed25519_key.pub`.
+It never opens the SSH host private key or changes SSH configuration. The
+public key alone cannot authorize access. An administrator must independently
+compare the device and host fingerprints and approve the request. Run `join`
+again as the same user to resume. A changed host key or conflicting local
+enrollment stops the request.
+
 ## Local identity
 
 Site launchers can supply one or more global `--trusted-ca SHA256:...` options

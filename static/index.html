@@ -96,23 +96,37 @@
             <label class="search"><span data-icon="search"></span>
               <input id="query" aria-label="搜索设备名称、平台或地址" type="search" maxlength="128" autocomplete="off" placeholder="搜索设备、平台或地址">
             </label>
-            <select id="mode" aria-label="接入角色">
-              <option value="">所有角色</option>
-              <option value="client">客户端</option>
-              <option value="target">目标主机</option>
-              <option value="both">双向设备</option>
+            <select id="mode" aria-label="按连接模式筛选">
+              <option value="">所有模式</option>
+              <option value="outgoing">可发起连接</option>
+              <option value="incoming">可被访问</option>
+              <option value="both">双向</option>
+              <option value="client">仅发起</option>
+              <option value="target">仅接收</option>
+              <option value="off">已暂停</option>
             </select>
           </div>
         </div>
         <div class="panel">
           <table aria-label="设备与访问权限">
             <thead><tr>
-              <th scope="col">设备名称</th><th scope="col">角色</th><th scope="col">SSH 地址</th>
+              <th scope="col" class="pick">
+                <label title="全选当前结果"><input type="checkbox" id="check-all" aria-label="全选当前结果" disabled><span>全选当前结果</span></label>
+              </th>
+              <th scope="col">设备名称</th><th scope="col">连接模式</th><th scope="col">SSH 地址</th>
               <th scope="col">状态</th><th scope="col">最近活动</th><th scope="col">操作</th>
             </tr></thead>
             <tbody id="rows"></tbody>
           </table>
           <div id="no-devices" class="empty" hidden></div>
+        </div>
+        <div id="selection" role="region" aria-label="所选设备操作" hidden>
+          <div class="selection-tools">
+            <strong id="picked-count" role="status"></strong>
+            <button id="similar" type="button" class="subtle" title="选择当前结果中相同状态和模式的设备">选择同类</button>
+            <button id="unselect" type="button" class="subtle">取消选择</button>
+          </div>
+          <div id="batch"></div>
         </div>
       </section>
       <section id="events" class="panel" aria-label="操作记录" hidden>

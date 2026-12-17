@@ -41,6 +41,12 @@ ID = r"[a-f0-9]{32}"
 USER = "baogate"
 HOME = Path("/var/lib/baogate/target")
 HOST_FILE = Path("/etc/ssh/ssh_host_ed25519_key.pub")
+ROLES = {
+    "client": "may initiate connections to granted targets",
+    "target": "may receive connections only",
+    "both": "may initiate and receive connections",
+    "off": "paused, connections disabled",
+}
 
 
 def b64(data):
@@ -304,11 +310,18 @@ def endpoint(address, port):
     return address
 
 
-def local_host_key():
-    check(sys.platform.startswith("linux") and os.geteuid() == 0, "Target setup requires local Linux root")
+def host_public_key():
+    check(sys.platform.startswith("linux"), "Imported host attachment requires Linux")
     meta = HOST_FILE.lstat()
     check(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and not meta.st_mode & 0o022, "Untrusted host key file")
-    return check_key(" ".join(HOST_FILE.read_text(encoding="ascii").split()[:2]))
+    lines = HOST_FILE.read_bytes().splitlines()
+    check(len(lines) == 1, "Expected one SSH host public key")
+    return check_key(b" ".join(lines[0].split()[:2]).decode("ascii"))
+
+
+def local_host_key():
+    check(sys.platform.startswith("linux") and os.geteuid() == 0, "Target setup requires local Linux root")
+    return host_public_key()
 
 
 def ca_pins(config):
@@ -509,17 +522,23 @@ def target_account(config, path, trust, remove=False):
 
 def validate_status(config, reply):
     check(reply["status"] in ("pending", "installing", "active", "rejected", "revoked")
+          and reply.get("role", reply["mode"]) in ROLES
           and re.fullmatch(ID, reply["id"]) and config.get("id", reply["id"]) == reply["id"]
           and reply["fingerprint"] == fingerprint(config["key"]) and
           all(reply[k] == config["join"][k] for k in ("name", "mode")), "Enrollment identity mismatch")
 
 
-def resume(config, path, wait, submit=False):
+def resume(config, path, wait, submit=False, *, with_role=False):
+    def outcome(reply):
+        if with_role:
+            return reply["status"], reply.get("role", reply["mode"])
+        return reply["status"]
+
     if not submit:
         check(config.get("id"), "Enrollment incomplete. Run join to resume")
         result = request(config, {"op": "status"})
         validate_status(config, result)
-        return result["status"]
+        return outcome(result)
     deadline = time.monotonic() + wait
     while True:
         result = request(config, config["join"] if submit or not config.get("id") else {"op": "status"})
@@ -535,7 +554,7 @@ def resume(config, path, wait, submit=False):
             result = request(config, {"op": "installed"})
             validate_status(config, result)
         if result["status"] not in ("pending", "installing") or time.monotonic() >= deadline:
-            return result["status"]
+            return outcome(result)
         time.sleep(min(5, max(0, deadline - time.monotonic())))
 
 
@@ -628,6 +647,7 @@ def main(argv=None):
     enroll = sub.add_parser("join", aliases=["init"])
     enroll.add_argument("--mode", choices=["client", "target", "both"])
     enroll.add_argument("--name")
+    enroll.add_argument("--attach", metavar="HOSTNAME", help="Apply as a client on an imported Linux target")
     enroll.add_argument("--address")
     enroll.add_argument("--port", type=int)
     enroll.add_argument("--wait", type=int, default=300, metavar="SECONDS")
@@ -646,12 +666,23 @@ def main(argv=None):
     path = private_path(create=joining)
     if joining:
         check(0 <= args.wait <= 86400, "Wait must be 0 to 86400 seconds")
+        if args.attach is not None:
+            check(re.fullmatch(NAME, args.attach) and args.name in (None, args.attach)
+                  and args.mode in (None, "client") and args.address is None and args.port is None,
+                  "Use --attach with the imported hostname and client mode only")
     if os.path.lexists(path):
         private_check(path)
         config = json.loads(path.read_bytes())
         if args.server and args.action != "remove-target":
             check(server_url(args.server) == config["server"], "Device is bound to another server")
         if joining:
+            saved = config["join"]
+            if args.attach is not None:
+                check(saved.get("attach_host_key") and args.attach == saved["name"],
+                      "Cannot attach an existing identity to another enrollment")
+            if "attach_host_key" in saved:
+                check(saved["mode"] == "client" and host_public_key() == saved["attach_host_key"],
+                      "Local SSH host public key changed")
             for field in ("mode", "name", "address", "port"):
                 value = getattr(args, field)
                 check(value is None or value == config["join"].get(field), "Device settings cannot be overwritten")
@@ -660,11 +691,13 @@ def main(argv=None):
     else:
         check(joining, "Run join first")
         url = server_url(args.server)
-        name = args.name or socket.gethostname().split(".")[0].lower()
+        name = args.attach or args.name or socket.gethostname().split(".")[0].lower()
         check(re.fullmatch(NAME, name), "Use --name with a short lowercase hostname")
         mode = args.mode or "client"
         body = dict(op="join", name=name, mode=mode, platform=platform.system())
-        if mode in ("target", "both"):
+        if args.attach is not None:
+            body["attach_host_key"] = host_public_key()
+        elif mode in ("target", "both"):
             check(args.address, "Supply --address for Linux targets")
             port = args.port if args.port is not None else 22
             body.update(address=endpoint(args.address, port), port=port, host_key=local_host_key())
@@ -689,17 +722,20 @@ def main(argv=None):
     check(not config.get("removed"), "Local target removed. Revoke the device on the server.")
     if joining or args.action == "status":
         print(config["join"]["name"], config["backend"], fingerprint(config["key"]), flush=True)
-        if config["join"].get("host_key"):
-            print("SSH host", fingerprint(config["join"]["host_key"]), flush=True)
+        host_key = config["join"].get("host_key") or config["join"].get("attach_host_key")
+        if host_key:
+            print("SSH host", fingerprint(host_key), flush=True)
         if joining and args.wait:
             print("Waiting for device approval. Run join again to resume.", flush=True)
-    state = resume(config, path, args.wait if joining else 0, submit=joining)
+    state, role = resume(config, path, args.wait if joining else 0, submit=joining, with_role=True)
     if joining or args.action == "status":
         print(state)
+        print("Role", role, "-", ROLES[role] if state == "active" else "awaiting activation or unavailable")
         if state == "installing":
             print("Run join from the local Linux root console to install trust.")
         return 0 if state == "active" or args.action == "status" else 2
-    check(state == "active" and config["join"]["mode"] in ("client", "both"), "Device is " + state + " or target-only")
+    check(state == "active" and role in ("client", "both"),
+          "Device cannot initiate connections (state %s, role %s)" % (state, role))
     rows = targets(config)
     if args.action == "list":
         for row in rows:

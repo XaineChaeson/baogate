@@ -367,79 +367,271 @@ def ca_key():
 def read_grants(client):
     return [r[0] for r in db().execute("SELECT target FROM grants WHERE client=? ORDER BY target",(client,))]
 
+def flag(key, default=None):
+    item=one("SELECT value FROM flags WHERE key=?",key)
+    return item["value"] if item else default
+
+
+def enrolled_mode(d):
+    return flag("enrolled:"+d["id"], d["mode"])
+
+
+def directory_snapshot():
+    """Read authorization state in one transaction. Heartbeats must not stale a preview."""
+    links=dict(db().execute("SELECT key,value FROM flags WHERE key LIKE 'attach:%' OR key LIKE 'enrolled:%'"))
+    rows={}
+    for item in db().execute("""SELECT * FROM devices WHERE status!='pending' OR created>=?
+                               ORDER BY created DESC,name,id""",(now()-86400,)):
+        d=dict(item)
+        ident=d["id"]
+        d["enrolled_mode"]=links.get("enrolled:"+ident,d["mode"])
+        d["attach_to"]=links.get("attach:"+ident)
+        d["can_initiate"]=bool(d["fingerprint"])
+        d["can_receive"]=bool(d["host_key"])
+        rows[ident]=d
+    grants=set(tuple(r) for r in db().execute("SELECT client,target FROM grants"))
+    stable=[{k:v for k,v in d.items() if k!="last_seen"} for d in rows.values()]
+    revision=digest(json.dumps([stable,sorted(grants)],sort_keys=True,separators=(",",":")))
+    return rows,grants,revision
+
+
 @app.get("/api/overview")
 def overview():
-    require_admin()
-    rows=[]
-    for d in db().execute("SELECT * FROM devices WHERE status!='pending' OR created>=? ORDER BY created DESC,name",
-                          (now()-86400,)):
-        fields="id name platform mode status created last_seen address port fingerprint".split()
-        rows.append({**{key:d[key] for key in fields},"imported":bool(d["imported"]),
-            "host_fingerprint":fp(d["host_key"]) if d["host_key"] else None,
-            "targets":read_grants(d["id"])})
-    events=[dict(e) for e in db().execute("SELECT at,action,name FROM events ORDER BY id DESC LIMIT 100")]
-    return jsonify(devices=rows,events=events,issuer_ready=(CONFIG/"ca.pub").is_file() and issuer.ready())
+    with db():
+        db().execute("BEGIN")
+        require_admin()
+        devices,grants,revision=directory_snapshot()
+        targets={}
+        for source,target in sorted(grants):
+            targets.setdefault(source,[]).append(target)
+        rows=[]
+        for ident,d in devices.items():
+            fields=("id name platform mode status created last_seen address port fingerprint "
+                    "enrolled_mode can_initiate can_receive attach_to").split()
+            host=devices.get(d["attach_to"],d)
+            rows.append({**{key:d[key] for key in fields},"imported":bool(d["imported"]),
+                         "ssh_user":host["user"] if host["host_key"] else None,
+                         "host_fingerprint":fp(host["host_key"]) if host["host_key"] else None,
+                         "targets":targets.get(ident,[])})
+        events=[dict(e) for e in db().execute("SELECT at,action,name FROM events ORDER BY id DESC LIMIT 100")]
+    return jsonify(devices=rows,events=events,revision=revision,
+                   issuer_ready=(CONFIG/"ca.pub").is_file() and issuer.ready())
 
-def checked_ids(values, modes, own):
-    require(type(values) is list and len(values)<=512 and all(type(v) is str for v in values))
-    require(len(set(values))==len(values))
-    for value in values:
-        peer=one("SELECT mode,status FROM devices WHERE id=?",value)
-        require(value!=own and peer and peer["mode"] in modes and peer["status"]=="active",
-                "设备或授权范围有变化，请重新加载",409)
+
+def selected_ids(values, limit=512):
+    require(type(values) is list and len(values)<=limit and all(
+            type(v) is str and re.fullmatch(r"[0-9a-f]{32}",v) for v in values),"设备选择无效")
+    require(len(set(values))==len(values),"不能重复选择同一设备")
     return values
 
-def ensure_unique(d):
-    names={d["name"].casefold()}
-    for h in db().execute("SELECT * FROM devices WHERE id<>? AND status IN ('active','installing')",(d["id"],)):
-        require(names.isdisjoint({h["name"].casefold(),*(v.casefold() for v in json.loads(h["aliases"]))}),
-                "名称已使用，请核实设备身份",409)
-        if d["mode"] in TARGET and h["mode"] in TARGET:
-            require((d["address"],d["port"])!=(h["address"],h["port"]) and
-                    d["host_key"]!=h["host_key"],"主机身份或地址已登记",409)
+
+def check_collisions(candidates):
+    names,hosts,endpoints=set(),set(),set()
+    for d in candidates:
+        for name in [d["name"],*json.loads(d["aliases"])]:
+            require(name.casefold() not in names,"设备名称或别名冲突",409)
+            names.add(name.casefold())
+        if d["host_key"]:
+            address_port=d["address"],d["port"]
+            require(d["host_key"] not in hosts and address_port not in endpoints,
+                    "主机身份或地址已登记",409)
+            hosts.add(d["host_key"])
+            endpoints.add(address_port)
+
+
+def batch_plan(body,devices,grants):
+    """Build a deterministic permission diff without changing any device or grant."""
+    action=body.get("action")
+    ids=selected_ids(body.get("ids"),100)
+    require(ids,"请至少选择一台设备")
+    options={"role":{"mode"},"access":{"operation","direction","peers"},
+             "approve":{"targets","clients"},"reject":set(),"revoke":set()}
+    require(type(action) is str and action in options,"无效操作")
+    require(not set(body)-{"action","ids","revision"}-options[action],"操作参数不匹配")
+    states={"approve":("pending",),"reject":("pending",),"revoke":("active","installing")}
+    for ident in ids:
+        require(ident in devices and devices[ident]["status"] in states.get(action,("active",)),
+                "设备已变更或状态不适用，请刷新后重试",409)
+    selected=set(ids)
+    changed=set()
+    before=set(grants)
+    after=set(before)
+    updates={}
+    attached={}
+    skipped=0
+
+    def peers(key,modes):
+        values=selected_ids(body.get(key,[]))
+        require(all(v in devices and devices[v]["status"]=="active" and devices[v]["mode"] in modes
+                    for v in values),"对端不可用或访问方向不匹配",409)
+        return set(values)
+
+    if action in ("reject","revoke"):
+        after={pair for pair in before if selected.isdisjoint(pair)}
+        for ident in ids:
+            updates[ident]={"status":"rejected" if action=="reject" else "revoked"}
+    elif action=="role":
+        role=body.get("mode")
+        require(type(role) is str and role in CLIENT|TARGET|{"off"},"无效角色")
+        for ident in ids:
+            d=devices[ident]
+            require(role not in CLIENT or d["can_initiate"],"请先从该设备补登记发起身份",409)
+            require(role not in TARGET or d["can_receive"],"设备缺少 SSH 主机密钥和入站信任",409)
+            if role!=d["mode"]:
+                updates[ident]={"mode":role}
+        after={(a,b) for a,b in before if (a not in selected or role in CLIENT)
+                                      and (b not in selected or role in TARGET)}
+    elif action=="access":
+        operation=body.get("operation")
+        direction=body.get("direction")
+        require(operation in ("add","remove","replace") and direction in ("incoming","outgoing")
+                and "peers" in body,"缺少授权范围或方向")
+        outgoing=direction=="outgoing"
+        wanted=peers("peers",TARGET if outgoing else CLIENT)
+        require(wanted or operation=="replace","请选择对端")
+        require(all(devices[i]["mode"] in (CLIENT if outgoing else TARGET) for i in ids),
+                "所选设备的访问方向不匹配",409)
+        if operation=="replace":
+            # An installation in progress cannot be edited implicitly.
+            def preserve(pair):
+                source,peer=pair if outgoing else pair[::-1]
+                return source not in selected or devices[peer]["status"]!="active"
+            after={pair for pair in before if preserve(pair)}
+        for i in ids:
+            skipped+=int(i in wanted)
+            others=wanted-{i}
+            require(not (operation=="replace" and wanted and not others),
+                    "替换范围仅包含设备自身，请重新选择",409)
+            for peer in others:
+                pair=(i,peer) if outgoing else (peer,i)
+                if operation=="remove":
+                    after.discard(pair)
+                else:
+                    after.add(pair)
+    else:
+        targets,clients=peers("targets",TARGET),peers("clients",CLIENT)
+        require(not targets or any(devices[i]["mode"] in CLIENT for i in ids),"无设备可发起连接")
+        require(not clients or any(devices[i]["mode"] in TARGET for i in ids),"无设备可接收连接")
+        candidates=[d for d in devices.values() if d["status"] in ("active","installing")]
+        ca=None
+        for ident in ids:
+            d=devices[ident]
+            require(now()-d["created"]<=86400,"申请已过期",409)
+            source=ident
+            if d["attach_to"]:
+                source=d["attach_to"]
+                h=devices.get(source)
+                require(len(ids)==1 and h and h["imported"] and h["status"]=="active"
+                        and h["name"]==d["name"] and not h["fingerprint"] and source not in targets
+                        and h["mode"] in ("target","off") and d["mode"]=="client",
+                        "补登记需要单独审批，请核对主机与身份",409)
+                attached[ident]=source
+                updates[source]={"mode":"both" if h["mode"]=="target" else "client","fingerprint":d["fingerprint"]}
+                changed.add(ident)
+            else:
+                candidates.append(d)
+                if d["mode"] in TARGET:
+                    ca=ca or ca_key()
+                    require(ca!=d["host_key"],"目标不能使用 CA 作为主机密钥")
+                    updates[ident]={"status":"installing","ca":ca}
+                else:
+                    updates[ident]={"status":"active"}
+            if d["mode"] in CLIENT:
+                after.update((source,t) for t in targets)
+            if d["mode"] in TARGET:
+                after.update((c,ident) for c in clients)
+        check_collisions(candidates)
+    added,removed=sorted(after-before),sorted(before-after)
+    require(len(added)+len(removed)<=5000,"单次最多变更 5000 条访问关系，请分批操作")
+    changed.update(updates)
+    for pair in added+removed:
+        changed.update(selected.intersection(pair))
+    summary=dict(added=added,removed=removed,changed=sorted(changed),skipped_self=skipped)
+    return summary,updates,attached
+
+
+def commit_plan(action,devices,plan):
+    summary,updates,attached=plan
+    for pending,host in attached.items():
+        # Keep the original host ID, CA, principal and grants. The device sees its
+        # original enrollment ID on the wire so it can resume without rekeying.
+        db().execute("DELETE FROM devices WHERE id=? AND status='pending'",(pending,))
+        db().execute("DELETE FROM flags WHERE key=?",("attach:"+pending,))
+        db().execute("INSERT INTO flags VALUES(?,?)",("wire:"+host,pending))
+        db().execute("INSERT OR REPLACE INTO flags VALUES(?,?)",("enrolled:"+host,"client"))
+    for ident,fields in updates.items():
+        if "mode" in fields:
+            db().execute("INSERT OR IGNORE INTO flags VALUES(?,?)",("enrolled:"+ident,devices[ident]["enrolled_mode"]))
+        for column,value in fields.items():
+            require(column in ("status","mode","ca","fingerprint"))
+            db().execute("UPDATE devices SET "+column+"=? WHERE id=?",(value,ident))
+    db().executemany("DELETE FROM grants WHERE client=? AND target=?",summary["removed"])
+    db().executemany("INSERT INTO grants VALUES(?,?)",summary["added"])
+    for ident in summary["changed"]:
+        d=devices[ident]
+        if ident in attached:
+            audit("attach",d["name"])
+        elif ident not in attached.values():
+            text=d["name"]
+            if action=="role":
+                text+=f" · {d['mode']} → {updates[ident]['mode']}"
+            audit(action,text)
+    for verb in ("added","removed"):
+        for a,b in summary[verb]:
+            audit(verb,devices[a]["name"]+" → "+devices[b]["name"])
+
+
+@app.post("/api/batch")
+def batch():
+    with db():
+        db().execute("BEGIN IMMEDIATE")
+        session=require_admin()
+        body=g.body.copy()
+        preview=body.pop("preview",False)
+        confirmation=body.pop("confirmation",None)
+        require(type(preview) is bool and not (preview and confirmation is not None))
+        devices,grants,revision=directory_snapshot()
+        require(body.get("revision")==revision,"设备或授权已更改，请刷新后重新核对",409)
+        plan=batch_plan(body,devices,grants)
+        proof=digest(json.dumps([body,plan],sort_keys=True,separators=(",",":")))
+        if preview:
+            token=secrets.token_urlsafe(32)
+            db().execute("DELETE FROM flows WHERE expiry<=?",(now(),))
+            db().execute("INSERT INTO flows VALUES(?,?,?,?,?)",
+                         (digest(token),"batch",session["digest"],proof,now()+300))
+            return jsonify(confirmation=token,**plan[0])
+        require(type(confirmation) is str and len(confirmation)==43,"请先预览本次操作",409)
+        result=db().execute("""DELETE FROM flows WHERE id=? AND purpose='batch' AND binding=?
+                             AND challenge=? AND expiry>?""",(digest(confirmation),session["digest"],proof,now()))
+        require(result.rowcount==1,"确认已过期或操作已变更，请重新预览",409)
+        commit_plan(body["action"],devices,plan)
+    return jsonify(ok=True,**plan[0])
+
 
 @app.post("/api/devices/<ident>/<action>")
 def manage(ident,action):
+    """Older single-device clients use the same role and grant checks."""
     with db():
         db().execute("BEGIN IMMEDIATE")
         require_admin()
-        d=one("SELECT * FROM devices WHERE id=?",ident)
-        require(d,"找不到设备",404)
-        current=d["status"]
-        if action in ("reject","revoke"):
-            require(current in (("pending",) if action=="reject" else ("active","installing")),
-                    "此设备状态已修改",409)
-            new="rejected" if action=="reject" else "revoked"
-            db().execute("DELETE FROM grants WHERE client=? OR target=?",(ident,ident))
-            db().execute("UPDATE devices SET status=? WHERE id=?",(new,ident))
-        elif action in ("access","approve"):
-            targets=checked_ids(g.body.get("targets",[]),TARGET,ident)
-            clients=checked_ids(g.body.get("clients",[]),CLIENT,ident)
-            require(not targets or d["mode"] in CLIENT)
-            require(not clients or d["mode"] in TARGET)
-            if action=="access":
-                require(current=="active" and d["mode"] in CLIENT and not clients and "targets" in g.body,
-                        "只能修改已启用的客户端",409)
-                previous=g.body.get("previous")
-                require(type(previous) is list and all(type(n) is str for n in previous)
-                        and sorted(previous)==read_grants(ident),"权限已被修改，请刷新并重新核对",409)
-                db().execute("""DELETE FROM grants WHERE client=? AND target IN
-                             (SELECT id FROM devices WHERE status='active')""",(ident,))
-            else:
-                require(current=="pending","申请已处理",409)
-                require(now()-d["created"]<=86400,"申请已过期，请让设备重新发起",409)
-                ensure_unique(d)
-                host=d["mode"] in TARGET
-                ca=ca_key() if host else None
-                require(not host or ca!=d["host_key"],"目标不能使用 CA 作为主机密钥")
-                db().execute("UPDATE devices SET status=?,ca=? WHERE id=?",
-                             ("installing" if host else "active",ca,ident))
-            for a,b in [(ident,t) for t in targets]+[(c,ident) for c in clients]:
-                db().execute("INSERT INTO grants VALUES(?,?)",(a,b))
-        else:
-            abort(404)
-        audit(action,d["name"])
+        devices,grants,_=directory_snapshot()
+        d=devices.get(ident)
+        require(d,"设备已变更或申请已过期",409)
+        require(not d["attach_to"] and action in ("access","approve","reject","revoke"),
+                "请在新版管理页面操作",409)
+        body={"action":action,"ids":[ident]}
+        if action=="access":
+            previous=g.body.get("previous")
+            require(type(previous) is list and all(type(n) is str for n in previous)
+                    and sorted(previous)==read_grants(ident),"权限已被修改，请刷新并重新核对",409)
+            require("targets" in g.body and not g.body.get("clients"))
+            body.update(direction="outgoing",operation="replace",peers=g.body["targets"])
+        elif action=="approve":
+            body.update(targets=g.body.get("targets",[]),clients=g.body.get("clients",[]))
+        plan=batch_plan(body,devices,grants)
+        commit_plan(action,devices,plan)
     return jsonify(ok=True)
+
 
 @app.post("/v1/challenge")
 def challenge():
@@ -474,6 +666,15 @@ def join(fingerprint,b,d):
     require(type(name) is str and re.fullmatch(NAME,name) and type(mode) is str and mode in CLIENT|TARGET)
     require(type(platform) is str and 0<len(platform)<=48 and platform.isprintable())
     ip,port,key=b.get("address"),b.get("port"),b.get("host_key")
+    attach=b.get("attach_host_key")
+    host=None
+    if attach is not None:
+        require(mode=="client" and platform=="Linux","仅 Linux 设备可补登记")
+        parse_key(attach,True)
+        require(fp(attach)!=fingerprint,"设备密钥与 SSH 主机密钥必须分开")
+        host=one("SELECT * FROM devices WHERE imported=1 AND name=? AND host_key=?",name,attach)
+        require(host and host["status"]=="active" and host["fingerprint"] in (None,fingerprint),
+                "无法匹配可补登记的主机",409)
     if mode in TARGET:
         address(ip,port)
         parse_key(key,True)
@@ -484,8 +685,12 @@ def join(fingerprint,b,d):
         require(one("SELECT count(*) FROM devices WHERE status='pending' AND created>=?",
                     now()-86400)[0]<256,"待审批设备已满",429)
     if d:
-        require((d["name"],d["mode"],d["platform"],d["address"],d["port"],d["host_key"])==
-                (name,mode,platform,ip,port,key),"此密钥已绑定其他申请",409)
+        if d["imported"]:
+            require(host and host["id"]==d["id"] and enrolled_mode(d)=="client","登记身份不匹配",409)
+        else:
+            require((d["name"],enrolled_mode(d),d["platform"],d["address"],d["port"],d["host_key"])==
+                    (name,mode,platform,ip,port,key),"此密钥已绑定其他申请",409)
+            require(flag("attach:"+d["id"])==(host["id"] if host else None),"补登记的主机不匹配",409)
         if d["status"]=="pending" and now()-d["created"]>86400:
             db().execute("UPDATE devices SET created=? WHERE id=?",(now(),d["id"]))
         return
@@ -494,6 +699,8 @@ def join(fingerprint,b,d):
         host_key,principal,user,created) VALUES(?,?,?,?,'pending',?,?,?,?,?,?,?)""",
         (ident,name,mode,platform,fingerprint,ip,port,key,
          "baogate-"+ident if key else None,"baogate" if key else None,now()))
+    if host:
+        db().execute("INSERT INTO flags VALUES(?,?)",("attach:"+ident,host["id"]))
     audit("join",name)
 
 def allowed(client):
@@ -527,7 +734,8 @@ def device():
                 audit("activate",d["name"])
                 d=one("SELECT * FROM devices WHERE id=?",ident)
         if op in ("join","status","installed"):
-            answer={k:d[k] for k in ("id","name","mode","status","fingerprint")}
+            answer={k:d[k] for k in ("name","status","fingerprint")}
+            answer.update(id=flag("wire:"+ident,ident),mode=enrolled_mode(d),role=d["mode"])
             if d["status"]=="installing":
                 answer["trust"]={k:d[k] for k in ("ca","principal","user")}
             return jsonify(answer)

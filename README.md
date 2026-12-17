@@ -39,6 +39,14 @@ python3 client/baogate.py go build-host uname -a
 
 A grant is directional. Approving a target does not confer any outbound permissions. Revocation stops new issuance through this gateway. Existing certificates and open sessions need separate handling.
 
+## Manage a fleet
+
+Select up to 100 devices in the dashboard. Review fingerprints before approving a group of requests. For active devices, choose who they can reach or who can reach them. Add keeps existing permissions, remove subtracts selected pairs, and replace sets the complete scope for active peers. Review the exact additions and removals, including the receiving SSH account, before confirming. The server commits the entire batch in one SQLite transaction. A changed directory, expired confirmation or failed operation requires a new preview. Each batch may change up to 5,000 directed grants.
+
+An active device can initiate, receive, do both or pause. Disabling a direction removes its grants, including grants awaiting installation. Re-enabling that direction starts with no restored permissions. Ordinary scope replacement leaves in-progress installations alone. Changing direction never grants sudo or selects a different Unix account.
+
+Initiating requires a registered device key. Receiving requires a verified SSH target with local trust. An imported Linux target can [request an initiating identity](client/README.md#request-client-access-from-an-imported-linux-target) without replacing its host record. Review this request individually. A public host key alone cannot prove possession of a machine. Use the current client on devices whose roles change.
+
 ## How a connection works
 
 1. The device signs a single-use challenge and the requested operation. Windows prefers a TPM key. Other supported systems can use a local Ed25519 identity.

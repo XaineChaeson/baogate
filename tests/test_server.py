@@ -208,6 +208,56 @@ class BrokerTest(unittest.TestCase):
         self.api("logout")
         self.get("overview", 401)
 
+    def test_attach_to_imported_host_is_explicit_and_preserves_grants(self):
+        self.bootstrap()
+        host_id = "9" * 32
+        with self.server.app.app_context(), self.server.db() as con:
+            con.execute("""INSERT INTO devices(id,name,mode,platform,status,address,port,host_key,
+                           principal,user,ca,aliases,imported,created)
+                           VALUES(?,'storage','target','Linux','active','192.0.2.41',22,?,
+                                  'existing-storage','operator',?,'[]',1,?)""",
+                        (host_id, self.host, cli.public(self.ca.public_key()), self.server.now()))
+        laptop = self.enroll("laptop")
+        self.api("devices/" + laptop["id"] + "/approve", {"targets": [host_id]})
+        with patch.object(cli, "local_host_key", return_value=cli.public(ed().public_key())):
+            target = self.enroll("testhost", True)
+        self.api("devices/" + target["id"] + "/approve")
+        self.run_cli("testhost", "join", "--wait", "0")
+        with patch.object(cli.platform, "system", return_value="Linux"), \
+                patch.object(cli, "host_public_key", return_value=self.host):
+            self.run_cli("local", "join", "--attach", "storage", "--wait", "0", code=2)
+            config = json.loads((self.folder / "local.json").read_bytes())
+            ident = config["id"]
+            rows = self.get("overview")
+            pending = next(d for d in rows["devices"] if d["id"] == ident)
+            self.assertEqual(pending["attach_to"], host_id)
+            self.assertEqual(pending["host_fingerprint"], cli.fingerprint(self.host))
+            self.api("devices/" + ident + "/approve", status=409)
+            with self.assertRaisesRegex(cli.Error, "403"):
+                cli.targets(config)
+            body = dict(revision=rows["revision"], ids=[ident], action="approve",
+                        targets=[target["id"]], clients=[])
+            self.api("batch", dict(body, preview=True, targets=[host_id]), status=409)
+            preview = self.api("batch", dict(body, preview=True))
+            self.assertEqual(preview["added"], [[host_id, target["id"]]])
+            self.api("batch", dict(body, confirmation=preview["confirmation"]))
+            self.assertIn("both", self.run_cli("local", "join", "--wait", "0"))
+            self.assertIn("testhost", self.run_cli("local", "list"))
+        self.assertEqual(cli.targets(laptop)[0]["id"], host_id)
+        snapshot = self.get("overview")
+        by_id = {r["id"]: r for r in snapshot["devices"]}
+        self.assertNotIn(ident, by_id)
+        self.assertTrue(by_id[host_id]["imported"])
+        self.assertEqual(by_id[host_id]["ssh_user"], "operator")
+        self.assertEqual(by_id[host_id]["mode"], "both")
+        body = dict(action="role", revision=snapshot["revision"], ids=[host_id], mode="target")
+        preview = self.api("batch", dict(body, preview=True))
+        self.api("batch", dict(body, confirmation=preview["confirmation"]))
+        self.assertEqual(cli.targets(laptop)[0]["id"], host_id)
+        with self.assertRaisesRegex(cli.Error, "403"):
+            cli.targets(config)
+        self.assertIn("target", self.run_cli("local", "status"))
+
     def test_device_challenge_replay_and_tamper(self):
         client = self.enroll("laptop")
         key = client["key"]

@@ -136,6 +136,110 @@ class Tests(unittest.TestCase):
         with self.assertRaises(b.Error):
             b.validate_status(config, dict(status, status="active", id="a"*32))
 
+    def test_live_role_overrides_requested_mode_without_rewriting_identity(self):
+        conf = dict(id="a"*32, backend="file", key=key(), server="https://test.invalid",
+                    join=dict(op="join", name="node", mode="target", host_key=key()))
+        b.save(self.path, conf, initial=True)
+        saved = self.path.read_bytes()
+        base = dict(status="active", mode="target", id=conf["id"], name="node",
+                    fingerprint=b.fingerprint(conf["key"]))
+        auth = self.setup_patch(b, "request")
+        listing = self.setup_patch(b, "targets", return_value=[row()])
+        connect = self.setup_patch(b, "connect", return_value=0)
+        with patch.dict(b.os.environ, {"BAOGATE_URL": conf["server"]}):
+            for role in ("both", "client"):
+                auth.return_value = dict(base, role=role)
+                self.assertEqual(b.main(["status"]), 0)
+                self.assertIn("Role " + role, sys.stdout.getvalue())
+                for argv in (["list"], ["doctor", "example"], ["go", "example"]):
+                    self.assertEqual(b.main(argv), 0)
+            self.assertEqual(listing.call_count, 6)
+            self.assertEqual(connect.call_count, 4)
+            listing.reset_mock()
+            connect.reset_mock()
+            for reply in (base, dict(base, role="target"), dict(base, role="off"),
+                          dict(base, role="client", status="revoked"), dict(base, role="unknown"),
+                          dict(base, mode="client", role="client")):
+                auth.return_value = reply
+                for argv in (["list"], ["doctor", "example"], ["go", "example"]):
+                    with self.assertRaises(b.Error):
+                        b.main(argv)
+            listing.assert_not_called()
+            connect.assert_not_called()
+            auth.return_value = dict(base, role="off")
+            self.assertEqual(b.main(["status"]), 0)
+            self.assertIn("Role off - paused", sys.stdout.getvalue())
+            with self.assertRaises(b.Error):
+                b.main(["join", "--attach", "node"])
+        self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_attach_imported_target_with_current_user_device_key(self):
+        host_key, device = key(), ed()
+        pub = b.public(device.public_key())
+        host_file = self.path.parent / "ssh_host_ed25519_key.pub"
+        host_file.write_text(host_key + " synthetic-host\n", encoding="ascii")
+        self.setup_patch(b, "HOST_FILE", host_file)
+        self.setup_patch(b, "sys", types.SimpleNamespace(platform="linux"))
+        self.setup_patch(b.platform, "system", return_value="Linux")
+        new_key = self.setup_patch(b, "identity", return_value=dict(key=pub, backend="file", handle="test"))
+        self.setup_patch(b, "sign", side_effect=lambda c, data: b.b64(device.sign(data)))
+        install = self.setup_patch(b, "target_account")
+        lstat = Path.lstat
+
+        def permissions(path):
+            if path == host_file:
+                return types.SimpleNamespace(st_mode=0o100644, st_uid=0)
+            return lstat(path)
+
+        approved = False
+        received = []
+
+        def broker(server, path, message):
+            self.assertEqual(message["key"], pub)
+            self.assertNotEqual(message["key"], host_key)
+            if path == "challenge":
+                return {"nonce": "test-nonce-" + str(len(received))}
+            body = message["body"]
+            device.public_key().verify(base64.b64decode(message["signature"]),
+                                       b.signing_input(message["nonce"], body))
+            received.append(body)
+            return dict(id="b"*32, name="imported", mode="client", fingerprint=b.fingerprint(pub),
+                        status="active" if approved else "pending", role="both" if approved else "off")
+
+        self.setup_patch(b, "post", side_effect=broker)
+        with patch.dict(b.os.environ, {"BAOGATE_URL": "https://test.invalid"}), patch.object(Path, "lstat", permissions):
+            self.assertEqual(b.main(["join", "--attach", "imported", "--wait", "0"]), 2)
+            saved = self.path.read_bytes()
+            self.assertIn(b.fingerprint(host_key), sys.stdout.getvalue())
+            self.assertEqual(received[0], {"op": "join", "name": "imported", "mode": "client",
+                                           "platform": "Linux", "attach_host_key": host_key})
+            with self.assertRaises(b.Error):
+                b.main(["list"])
+            self.assertEqual(received[1], {"op": "status"})
+            approved = True
+            self.assertEqual(b.main(["join", "--wait", "0"]), 0)
+            self.assertEqual(b.main(["join", "--attach", "imported", "--wait", "0"]), 0)
+            self.assertEqual(received[2:], [received[0], received[0]])
+            with self.assertRaises(b.Error):
+                b.main(["join", "--attach", "another"])
+            host_file.write_text(key(), encoding="ascii")
+            with self.assertRaisesRegex(b.Error, "changed"):
+                b.main(["join"])
+            self.assertEqual(saved, self.path.read_bytes())
+        new_key.assert_called_once()
+        install.assert_not_called()
+        b.subprocess.run.assert_not_called()
+
+    def test_attach_rejects_incompatible_options_and_non_linux(self):
+        self.setup_patch(b, "sys", types.SimpleNamespace(platform="win32"))
+        self.setup_patch(b, "identity", side_effect=AssertionError("Unexpected key creation"))
+        with patch.dict(b.os.environ, {"BAOGATE_URL": "https://test.invalid"}):
+            for args in ([], ["--name", "another"], ["--mode", "both"], ["--mode", "target"],
+                         ["--address", "192.0.2.5"], ["--port", "22"]):
+                with self.assertRaises(b.Error):
+                    b.main(["join", "--attach", "imported", *args])
+        self.assertFalse(self.path.exists())
+
     def test_client_cannot_become_target(self):
         device = key()
         config = dict(key=device, join=dict(mode="client", name="example", op="join"))

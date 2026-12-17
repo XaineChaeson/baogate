@@ -13,6 +13,8 @@ BaoGate is for a private network with trusted infrastructure operators. Only exp
 
 ## Incident response
 
+Before bulk changes, verify both directions and the local account shown on each target. Inspect the removal list when replacing a scope or disabling a direction. Each preview expires in five minutes and is bound to the authenticated session, submitted operation and directory snapshot. An imported host attachment requires separate approval. Compare the new device fingerprint on the intended machine through a trusted channel, since someone else could copy its public SSH host key.
+
 Revoke a lost device or remove its grants in the dashboard. Check recent issuance events and the independent OpenBao audit trail. Revocation stops future requests through BaoGate. A previously issued SSH certificate remains valid until its short expiry. Disconnect live sessions at the affected hosts if necessary. Disable independent credentials and legacy access paths separately.
 
 For suspected broker compromise, stop gateway and broker, remove the dedicated signing policy and JWT role through an independent OpenBao administrator, then investigate issued certificates and active shells. Rebuild from a trusted source, rotate the broker identity, reconcile device revocations and test recovery before resuming. Preserve audit evidence. Never initialize an existing OpenBao store again.

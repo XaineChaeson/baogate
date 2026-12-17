@@ -12,6 +12,7 @@ const icons = {
   target: "M5 3h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2m0 11h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2M7 6.5h.01M7 17.5h.01M15 6.5h2M15 17.5h2",
   client: "M4 16V6a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v10m-18 0h20l-1 3H3l-1-3",
   both: "M3 7h18l-4-4M21 17H3l4 4",
+  off: "M9 5v14m6-14v14M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0",
   history: "M3 4v5h5M3 9a9 9 0 1 1 .5 7M12 7v5l3.5 2",
   exit: "M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h5m-1-9h12m-5-5 5 5-5 5",
   refresh: "M20 4v6h-6M4 20v-6h6M20 10A8.3 8.3 0 0 0 4.3 8M4 14a8.3 8.3 0 0 0 15.7 2",
@@ -21,18 +22,24 @@ const icons = {
   copy: "M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2m5-4V3H4a1 1 0 0 0-1 1v11h1",
   alert: "M11 4 2 19a1 1 0 0 0 1 1.5h18a1 1 0 0 0 1-1.5L13 4a1.2 1.2 0 0 0-2 0M12 10v4m0 3h.01"
 };
-const modes = {client: "客户端", target: "目标主机", both: "双向设备"};
+const modes = {both: "双向", client: "仅发起", target: "仅接收", off: "已暂停"};
+const modeHelp = {both:"可发起连接，也可被访问", client:"只可发起连接", target:"只可被访问", off:"停止两个方向的访问"};
+const operations = {add:"添加", remove:"移除", replace:"替换"};
+const directions = {outgoing:"可以访问谁", incoming:"允许谁访问"};
+const verbs = {role:"调整模式", access:"调整权限", approve:"批准接入", reject:"拒绝申请", revoke:"撤销设备"};
 const statuses = {active: "已启用", pending: "待审批", installing: "安装中", rejected: "已拒绝", revoked: "已撤销"};
 const actions = {setup: "绑定管理员通行密钥", login: "管理员登录", import: "导入主机", join: "提交接入申请",
-  admin_reset: "重置管理员登录方式",
+  admin_reset: "重置管理员登录方式", role: "调整连接模式",
   approve: "批准接入", reject: "拒绝申请", revoke: "撤销设备", activate: "启用设备", access: "更新访问权限", sign: "签发 SSH 证书"};
 const session = {authenticated: false, setup: false, oidc: false, csrf: ""};
-const state = {devices: [], events: [], filter: "all", page: "devices", revision: 0};
+const state = {devices: [], events: [], visible: [], picked: new Set(), version: "", filter: "all", page: "devices", revision: 0};
 const filters = [...byId("filters").querySelectorAll("button")];
 const drawer = byId("drawer");
 const label = (map, key, fallback) => Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback;
 const isClient = d => ["client", "both"].includes(d.mode);
 const isHost = d => ["target", "both"].includes(d.mode);
+const canSelect = d => !d.attach_to && ["pending", "active", "installing"].includes(d.status);
+const maxBatch = 100;
 let editing = null;
 let busy = false;
 let toastTimer;
@@ -97,6 +104,12 @@ function lock(reason) {
   editing = null;
   state.devices = [];
   state.events = [];
+  state.visible = [];
+  state.version = "";
+  state.picked.clear();
+  byId("selection").hidden = true;
+  byId("batch").replaceChildren();
+  byId("picked-count").textContent = "";
   state.page = "devices";
   state.filter = "all";
   byId("mode").value = byId("query").value = "";
@@ -126,7 +139,9 @@ async function api(path, body) {
     if (response.status === 401 && session.authenticated) lock("会话已过期，请重新登录。");
     if (!response.ok || !data) {
       const fallback = response.status === 429 ? "请求过于频繁，请稍后重试。" : "服务暂时不可用，请稍后刷新。";
-      throw new Error(typeof data?.error === "string" ? data.error : fallback);
+      const error = new Error(typeof data?.error === "string" ? data.error : fallback);
+      error.status = response.status;
+      throw error;
     }
     return data;
   } catch (err) {
@@ -326,15 +341,18 @@ function identity(d, small = false) {
   const title = node("bdi", "name", deviceName(d));
   title.title = deviceName(d);
   text.append(title);
-  const lines = small ? [address(d), d.platform] : [d.platform, d.imported ? "已导入" : ""];
+  const lines = small ? [address(d), d.ssh_user ? "账号 " + d.ssh_user : d.platform] :
+    [d.platform, d.ssh_user ? "SSH · " + d.ssh_user : d.imported ? "已导入" : ""];
   if (lines.some(Boolean)) text.append(node("small", "", lines.filter(Boolean).join(" · ")));
+  if (d.attach_to) text.append(node("small","attach","增加发起权限 · 单独审批"));
   group.append(glyph, text);
   return group;
 }
 
 function status(d) {
-  const el = node("span", "state", label(statuses, d.status, "未知"));
-  el.dataset.status = d.status;
+  const paused = d.status === "active" && d.mode === "off";
+  const el = node("span", "state", paused ? "已登记" : label(statuses, d.status, "未知"));
+  el.dataset.status = paused ? "off" : d.status;
   return el;
 }
 
@@ -342,6 +360,17 @@ function matches(d, filter) {
   if (filter === "all") return true;
   if (filter === "other") return !["pending","active"].includes(d.status);
   return d.status === filter;
+}
+
+function modeMatches(d, mode) {
+  if (mode === "outgoing") return isClient(d);
+  if (mode === "incoming") return isHost(d);
+  return !mode || mode === d.mode;
+}
+
+function searchable(d, query) {
+  return !query || [deviceName(d),d.platform,address(d),d.fingerprint,d.host_fingerprint,d.ssh_user].some(
+    value => String(value || "").toLowerCase().includes(query));
 }
 
 function empty(id, title, desc, reset = false) {
@@ -362,7 +391,7 @@ function renderDevices() {
   const query = byId("query").value.trim().toLowerCase();
   const mode = byId("mode").value;
   const selected = state.devices.filter(d =>
-    (!mode || d.mode === mode) && (!query || [deviceName(d),d.platform,address(d)].some(value => String(value || "").toLowerCase().includes(query)))
+    modeMatches(d,mode) && searchable(d,query)
   );
   for (const b of filters) {
     const k = b.dataset.filter;
@@ -373,13 +402,27 @@ function renderDevices() {
   const visible = selected.filter(d => matches(d,state.filter)).sort((a,b) =>
     label(rank,a.status,3) - label(rank,b.status,3) || b.created - a.created || String(deviceName(a)).localeCompare(deviceName(b))
   );
+  state.visible = visible.filter(canSelect);
   const list = document.createDocumentFragment();
   for (const d of visible) {
     const tr = node("tr");
+    const pick = node("td","pick");
+    const choice = checked("selected",d.id,node("span"),state.picked.has(d.id));
+    const box = choice.querySelector("input");
+    box.disabled = !canSelect(d);
+    if (d.attach_to) choice.title = "增加发起权限需单独审批";
+    box.setAttribute("aria-label","选择 " + deviceName(d));
+    box.addEventListener("change",() => {
+      if (box.checked) state.picked.add(d.id);
+      else state.picked.delete(d.id);
+      refreshSelection();
+    });
+    pick.append(choice);
     const name = node("th");
     name.scope = "row";
     name.append(identity(d));
     const role = node("td", "role", label(modes, d.mode, "未知"));
+    role.title = label(modeHelp,d.mode,"");
     const addr = node("td","addr",address(d) || "—");
     addr.title = address(d);
     const current = node("td","current");
@@ -393,13 +436,14 @@ function renderDevices() {
     open.setAttribute("aria-label", open.textContent + " " + deviceName(d));
     if (!pending) open.append(icon("more"));
     tr.addEventListener("click", e => {
-      if (!e.target.closest("button") && !window.getSelection()?.toString()) open.click();
+      if (!e.target.closest("button,.pick") && !window.getSelection()?.toString()) open.click();
     });
     controls.append(open);
-    tr.append(name,role,addr,current,seen,controls);
+    tr.append(pick,name,role,addr,current,seen,controls);
     list.append(tr);
   }
   byId("rows").replaceChildren(list);
+  refreshSelection();
   if (visible.length) empty("no-devices");
   else if (state.devices.length) empty("no-devices","没有符合条件的设备","试试其他设备名称、地址或筛选条件。",true);
   else empty("no-devices","尚无设备","设备首次提交接入申请后，会出现在这里。");
@@ -441,6 +485,9 @@ async function sync() {
   try {
     const data = await api("overview");
     if (revision !== state.revision) return;
+    if (drawer.open) return;
+    state.picked.clear();
+    state.version = data.revision;
     state.devices = data.devices || [];
     state.events = data.events || [];
     byId("health").textContent = data.issuer_ready ? "签发服务正常" : "签发服务未就绪";
@@ -464,6 +511,8 @@ byId("mode").addEventListener("change", renderDevices);
 byId("query").addEventListener("input", renderDevices);
 byId("refresh").addEventListener("click", sync);
 for (const page of ["devices","events"]) byId("nav-" + page).addEventListener("click", () => {
+  state.picked.clear();
+  refreshSelection();
   state.page = page;
   render();
 });
@@ -508,165 +557,525 @@ function checked(name, value, content, initial = false) {
   return wrap;
 }
 
-function accessSection(d, field, title) {
-  const section = node("fieldset");
-  const targets = field === "targets";
-  const options = state.devices.filter(other =>
-    other.id !== d.id && other.status === "active" && (targets ? isHost(other) : isClient(other))
-  );
-  const change = d.status === "pending" || targets;
-  const hasAccess = other => targets ? (d.targets || []).includes(other.id) : (other.targets || []).includes(d.id);
-  const entries = change ? options : options.filter(hasAccess);
-  section.append(node("legend", "", title));
-  if (!entries.length) {
-    const hint = targets ? "没有已启用的目标主机。" : change ? "没有已启用的客户端。" : "暂无客户端可以访问这台主机。";
-    section.append(node("p","help",hint));
-  } else if (change) {
-    section.append(node("p","help",targets ? "未勾选的主机将不允许此设备访问。" : "只有勾选的客户端才能访问这台主机。"));
-  } else section.append(node("p","help","如需调整，请在对应客户端的详情中修改访问权限。"));
-  const list = node("div","check-list");
-  for (const other of entries) {
-    const item = identity(other,true);
-    list.append(change ? checked(field,other.id,item,d.status === "active" && hasAccess(other)) : item);
+function chosenDevices() {
+  return state.visible.filter(d => state.picked.has(d.id));
+}
+
+function selectOnly(devices) {
+  state.picked = new Set(devices.map(d => d.id));
+  refreshSelection();
+}
+
+function refreshSelection() {
+  const chosen = chosenDevices();
+  // A hidden row can never become a batch subject, even when the filter is cleared.
+  state.picked = new Set(chosen.map(d => d.id));
+  for (const box of byId("rows").querySelectorAll("input")) {
+    box.checked = state.picked.has(box.value);
+    box.closest("tr").classList.toggle("selected",box.checked);
   }
-  if (entries.length) section.append(list);
-  return section;
+  const count = chosen.length;
+  const all = byId("check-all");
+  all.disabled = !state.visible.length;
+  all.checked = count > 0 && count === state.visible.length;
+  all.indeterminate = count > 0 && !all.checked;
+  byId("selection").hidden = !count;
+  const tools = byId("batch");
+  tools.replaceChildren();
+  if (!count) return;
+  byId("toast").textContent = "";
+  byId("picked-count").textContent = "已选 " + count + " 台";
+  const first = chosen[0];
+  const same = d => d.status === first.status && d.mode === first.mode;
+  const similar = byId("similar");
+  similar.hidden = !chosen.every(same) || !state.visible.some(d => same(d) && !state.picked.has(d.id));
+  const pending = chosen.filter(d => d.status === "pending");
+  const live = chosen.filter(d => d.status === "active");
+  const installing = chosen.filter(d => d.status === "installing");
+  const option = (name, action, cls="") => tools.append(button(name,cls,() => openBatch(chosen,action)));
+  if (count > maxBatch) {
+    tools.append(node("span","help","每次最多操作 100 台，请缩小选择范围。"));
+  } else if ((pending.length && pending.length !== count) || (installing.length && live.length)) {
+    for (const group of [pending,live,installing]) {
+      if (group.length) tools.append(button("只选" + statuses[group[0].status] + " " + group.length,"",() => selectOnly(group)));
+    }
+  } else if (pending.length) {
+    option("拒绝申请","reject","danger-quiet");
+    option("审批接入","approve","primary");
+  } else {
+    option("撤销设备","revoke","danger-quiet");
+    if (live.length) {
+      option("调整模式","role");
+      if (live.every(isClient)) option(directions.outgoing,"outgoing","primary");
+      if (live.every(isHost)) option(directions.incoming,"incoming","primary");
+    }
+  }
 }
 
-function submitBtn(text, cls) {
-  const b = node("button",cls,text);
-  b.type = "submit";
-  return b;
-}
+byId("check-all").addEventListener("change",e => selectOnly(e.target.checked ? state.visible : []));
+byId("unselect").addEventListener("click",() => selectOnly([]));
+byId("similar").addEventListener("click",() => {
+  const [first] = chosenDevices();
+  if (first) selectOnly(state.visible.filter(d => d.status === first.status && d.mode === first.mode));
+});
 
-function footer(...buttons) {
-  byId("actions").replaceChildren(...buttons);
-  note("detail-error");
-}
-
-function detailsHeader(d) {
-  const header = node("div", "line device-hero");
-  header.append(identity(d), status(d));
+function hero(d) {
+  const header = node("div","line device-hero");
+  header.append(identity(d),status(d));
   return header;
 }
 
-function openDetails(d) {
-  const form = byId("device-form");
-  const body = byId("detail");
-  const pending = d.status === "pending";
-  const live = d.status === "active";
-  editing = {id:d.id, previous:[...(d.targets || [])], action:pending ? "approve" : (live && isClient(d) ? "access" : null)};
-  byId("detail-title").textContent = pending ? "审批设备接入" : "设备详情";
-  body.replaceChildren(detailsHeader(d));
+function deviceInfo(d) {
   const info = node("dl");
-  row(info, "角色", label(modes,d.mode,"未知"));
-  row(info, "SSH 地址", address(d));
-  row(info, "登记时间", dateTime(d.created));
-  row(info, "最近活动", dateTime(d.last_seen));
-  body.append(info);
-  if (d.status === "installing") {
-    body.append(node("p","notice","等待目标机安装 SSH 信任并报告完成。启用后请另行测试实际连接。"));
-  }
-  if (pending) body.append(node("p", "notice", "请与设备本机显示的指纹逐项核对。名称和地址不足以证明设备身份。"));
-  if (d.fingerprint) body.append(printKey("设备公钥指纹",d.fingerprint));
-  if (d.host_fingerprint) body.append(printKey("SSH 主机指纹",d.host_fingerprint));
-  if (pending || live) {
-    if (isClient(d)) body.append(accessSection(d,"targets","此设备可访问的主机"));
-    if (isHost(d)) body.append(accessSection(d,"clients","可访问此主机的客户端"));
-  }
-  const controls = [];
-  if (pending) {
-    controls.push(button("拒绝申请","danger-quiet",() => confirmAction(d,"reject")));
-    const allow = submitBtn("批准接入","primary");
-    allow.disabled = true;
-    if (!d.fingerprint || (isHost(d) && !d.host_fingerprint)) {
-      body.append(node("p","notice trouble","缺少指纹，无法安全批准。请在设备上重新提交申请。"));
-    } else {
-      const confirm = checked("checked","yes",node("span","","我已核对设备指纹和访问范围"));
-      confirm.classList.add("consent");
-      const checkbox = confirm.querySelector("input");
-      checkbox.required = true;
-      checkbox.addEventListener("change",() => { allow.disabled = !checkbox.checked; });
-      for (const option of body.querySelectorAll("input")) option.addEventListener("change",() => {
-        checkbox.checked = false;
-        allow.disabled = true;
-      });
-      body.append(confirm);
-    }
-    controls.push(allow);
-  } else if (live || d.status === "installing") {
-    controls.push(button("撤销设备","danger-quiet",() => confirmAction(d,"revoke")));
-    if (live && isClient(d)) {
-      const save = submitBtn("保存权限","primary");
-      const choices = [...body.querySelectorAll('input[name="targets"]')];
-      const initial = choices.map(item => item.checked);
-      save.disabled = true;
-      for (const choice of choices) choice.addEventListener("change", () => {
-        save.disabled = choices.every((item,i) => item.checked === initial[i]);
-      });
-      controls.push(save);
-    } else controls.push(button("完成","",() => drawer.close()));
-  } else controls.push(button("关闭","",() => drawer.close()));
-  footer(...controls);
+  row(info,"连接模式",label(modeHelp,d.mode,"未知"));
+  row(info,"SSH 地址",address(d));
+  if (d.ssh_user) row(info,"SSH 登录账号",d.ssh_user);
+  row(info,"登记时间",dateTime(d.created));
+  row(info,"最近活动",dateTime(d.last_seen));
+  return info;
+}
+
+function keys(d) {
+  const fragment = document.createDocumentFragment();
+  if (d.fingerprint) fragment.append(printKey("设备公钥指纹",d.fingerprint));
+  if (d.host_fingerprint) fragment.append(printKey("SSH 主机指纹",d.host_fingerprint));
+  return fragment;
+}
+
+function reference(id) {
+  const d = editing.index.get(id);
+  return d ? deviceName(d) : String(id);
+}
+
+function showDrawer(title, children, controls) {
+  byId("detail-title").textContent = title;
+  byId("detail").replaceChildren(...children);
+  byId("actions").replaceChildren(...controls);
+  note("detail-error");
   if (!drawer.open) drawer.showModal();
   byId("close").focus({preventScroll:true});
-  form.scrollTop = body.scrollTop = 0;
+  byId("detail").scrollTop = 0;
 }
 
-function confirmAction(d, action) {
+// Keep previous controls (including individual fingerprint checks) only while
+// the same revision and the same list of subjects are under review.
+function backToCurrent() {
+  const title = byId("detail-title").textContent;
+  const children = [...byId("detail").children];
+  const controls = [...byId("actions").children];
+  const scroll = byId("detail").scrollTop;
+  return () => {
+    showDrawer(title,children,controls);
+    byId("detail").scrollTop = scroll;
+  };
+}
+
+function cancel(back) {
+  return button(back ? "返回" : "取消","",back || (() => drawer.close()));
+}
+
+function groupTitle(devices, prefix="已选") {
+  const list = node("div","subjects");
+  const head = node("strong","",prefix + " " + devices.length + " 台设备");
+  const names = node("p","subject-names");
+  devices.forEach((d,i) => {
+    if (i) names.append("、");
+    names.append(node("bdi","",deviceName(d)));
+  });
+  list.append(head,names);
+  return list;
+}
+
+function attachmentHelp(devices) {
+  const old = devices.filter(d => d.imported && !d.fingerprint);
+  if (!old.length) return [];
+  const intro = node("p","notice","导入的主机还没有发起连接所需的设备密钥。请在对应 Linux 主机上运行以下命令，再由管理员核对申请指纹并批准合并。");
+  const commands = old.map(d => {
+    const name = deviceName(d).replaceAll("'","'\\''");
+    return printKey(deviceName(d),"python3 -B client/baogate.py --server " + location.origin + " join --attach '" + name + "'");
+  });
+  return [intro,...commands];
+}
+
+function begin(devices) {
+  editing = {
+    devices, revision:state.version,
+    index:new Map(state.devices.map(d => [d.id,d]))
+  };
+}
+
+function openBatch(devices,action) {
+  if (busy || !devices.length) return;
+  begin(devices);
+  if (action === "approve") return approval();
+  if (action === "role") return roleEditor();
+  if (Object.hasOwn(directions,action)) return accessEditor(action);
+  showDrawer(verbs[action],[groupTitle(devices)],[cancel()]);
+  preview(action,{},false);
+}
+
+function openDetails(d) {
   if (busy) return;
-  const revoke = action === "revoke";
-  editing = {id:d.id, action};
-  byId("detail-title").textContent = revoke ? "确认撤销设备" : "确认拒绝申请";
-  const warning = revoke
-    ? "BaoGate 将停止为该设备签发新证书。已签发的证书仍可使用至到期，已建立的 SSH 连接需另行结束。"
-    : "此申请将被拒绝，设备不会获得任何新权限。";
-  const body = byId("detail");
-  body.replaceChildren(detailsHeader(d),node("p","notice trouble",warning));
-  if (revoke && d.imported) {
-    body.append(node("p","help","这是导入的主机。撤销只影响本平台签发的访问权限，原有独立管理通道仍需另行处理。"));
+  begin([d]);
+  if (d.status === "pending") return approval();
+  const active = d.status === "active";
+  const children = [hero(d),deviceInfo(d)];
+  if (d.ssh_user) children.push(node("p","help","连接时使用目标主机的本地账号 " +
+      d.ssh_user + "。更改连接方向不会改变该账号的系统权限。"));
+  if (d.status === "installing") children.push(node("p","notice","等待设备安装 SSH 信任并报告完成。启用后请另行测试实际连接。"));
+  if (active) {
+    const edit = button("调整模式","",() => roleEditor(backToCurrent()));
+    children.push(edit);
   }
-  const back = button("取消","",() => openDetails(d));
-  footer(back,submitBtn(revoke ? "确认撤销" : "确认拒绝","danger"));
-  body.scrollTop = 0;
-  back.focus();
+  if (active || d.status === "installing") {
+    children.push(permissionSummary(d,"outgoing"),permissionSummary(d,"incoming"));
+    if (active) children.push(...attachmentHelp([d]));
+  }
+  children.push(keys(d));
+  const controls = [];
+  if (active || d.status === "installing") controls.push(button("撤销设备","danger-quiet",() => preview("revoke")));
+  controls.push(button("完成","",() => drawer.close()));
+  showDrawer("设备详情",children,controls);
 }
 
-byId("device-form").addEventListener("submit", async e => {
-  e.preventDefault();
-  if (busy || !editing?.action || !e.submitter || e.submitter.disabled) return;
-  const {id,action} = editing;
-  const info = new FormData(e.currentTarget);
-  if (action === "approve" && !info.has("checked")) return;
-  const payload = {};
-  if (action === "approve" || action === "access") payload.targets = info.getAll("targets");
-  if (action === "approve") payload.clients = info.getAll("clients");
-  if (action === "access") payload.previous = editing.previous;
+function linked(d,peer,out) {
+  return out ? (d.targets || []).includes(peer.id) : (peer.targets || []).includes(d.id);
+}
+
+function permissionSummary(d,direction) {
+  const out = direction === "outgoing";
+  const enabled = out ? isClient(d) : isHost(d);
+  const items = [...editing.index.values()].filter(peer => linked(d,peer,out));
+  const section = node("section","scope");
+  const heading = node("div","line");
+  heading.append(node("strong","",directions[direction] + " · " + items.length));
+  if (d.status === "active" && enabled) {
+    const edit = button("调整","subtle",() => accessEditor(direction,backToCurrent()));
+    edit.setAttribute("aria-label","调整" + directions[direction]);
+    heading.append(edit);
+  }
+  section.append(heading);
+  if (!items.length) section.append(node("p","help",enabled ? "尚未授权任何设备。" : "此方向未开启。"));
+  for (const peer of items) {
+    const row = node("div","line peer-line");
+    row.append(identity(peer,true),status(peer));
+    section.append(row);
+  }
+  return section;
+}
+
+function approval() {
+  const devices = editing.devices;
+  const attach = devices[0].attach_to;
+  const single = devices.length === 1;
+  const heading = attach ? "增加发起连接权限" : (single ? "审批设备接入" : "审批 " + devices.length + " 台设备");
+  const explanation = attach ?
+    "批准后，申请将合并到已登记主机“" + reference(attach) + "”。请在这台主机上核对设备公钥指纹和 SSH 主机指纹。" :
+    "请逐台核对设备本机显示的指纹。名称和地址不足以证明身份。";
+  const children = [node("p","notice",explanation)];
+  const checks = [];
+  let missing = false;
+  for (const d of devices) {
+    const item = node("section","review-device");
+    item.append(hero(d));
+    if (single) item.append(deviceInfo(d));
+    else item.append(node("p","help",[modes[d.mode],address(d)].filter(Boolean).join(" · ")));
+    item.append(keys(d));
+    if (!d.fingerprint || ((isHost(d) || attach) && !d.host_fingerprint)) {
+      item.append(node("p","notice trouble","缺少指纹，无法安全批准。请重新提交申请。"));
+      missing = true;
+    } else {
+      const confirm = checked("checked",d.id,node("span","","我已核对这台设备的指纹"));
+      confirm.classList.add("consent");
+      const input = confirm.querySelector("input");
+      input.setAttribute("aria-label","我已核对 " + deviceName(d) + " 的指纹");
+      checks.push(input);
+      item.append(confirm);
+    }
+    children.push(item);
+  }
+  children.push(node("p","help","访问权限默认留空。可现在选择已启用的设备，也可在批准后单独设置。"));
+  const params = {};
+  for (const direction of ["outgoing","incoming"]) {
+    const out = direction === "outgoing";
+    const affected = devices.filter(out ? isClient : isHost);
+    if (!affected.length) continue;
+    const field = out ? "targets" : "clients";
+    const title = directions[direction] + (single ? "" : " · 适用 " + affected.length + " 台");
+    const picker = peerPicker(direction,field,title,"add",affected,attach);
+    params[field] = picker.selected;
+    children.push(picker.section);
+  }
+  const next = button("预览审批","primary",() => preview("approve",{
+    targets:params.targets?.() || [], clients:params.clients?.() || []
+  }));
+  next.disabled = true;
+  for (const box of checks) box.addEventListener("change",() => {
+    next.disabled = missing || !checks.every(b => b.checked);
+  });
+  showDrawer(heading,children,[button("拒绝申请","danger-quiet",() => preview("reject")),next]);
+}
+
+function roleEditor(back) {
+  const devices = editing.devices;
+  const same = devices.every(d => d.mode === devices[0].mode);
+  const enabled = devices.every(d => d.can_initiate);
+  const reachable = devices.every(d => d.can_receive);
+  const choices = node("fieldset","modes");
+  choices.append(node("legend","","调整后的连接模式"));
+  const children = [groupTitle(devices),choices,
+    node("p","help","关闭一个方向会删除该方向的已有授权。恢复模式后需要重新授权。")];
+  let mode = null;
+  const next = button("预览调整","primary",() => preview("role",{mode}));
+  next.disabled = true;
+  for (const [key,title] of Object.entries(modes)) {
+    const line = node("span");
+    line.append(node("strong","",title),node("small","",modeHelp[key]));
+    const option = checked("mode",key,line,same && devices[0].mode === key);
+    const input = option.querySelector("input");
+    input.type = "radio";
+    input.disabled = (isClient({mode:key}) && !enabled) || (isHost({mode:key}) && !reachable);
+    input.addEventListener("change",() => {
+      mode = key;
+      next.disabled = same && devices[0].mode === key;
+    });
+    choices.append(option);
+  }
+  if (!enabled || !reachable) {
+    const hint = !reachable ? "部分设备未登记 SSH 主机信息，暂时无法被访问。" : "部分设备没有发起连接所需的密钥。";
+    children.push(node("p","help",hint),...attachmentHelp(devices));
+  }
+  showDrawer("调整连接模式",children,[cancel(back),next]);
+}
+
+function peerPicker(direction,field,title,operation,subjects,exclude) {
+  const out = direction === "outgoing";
+  const section = node("fieldset","peers");
+  section.append(node("legend","",title));
+  const list = node("div","check-list");
+  const entries = [];
+  for (const peer of editing.index.values()) {
+    if (peer.id === exclude || peer.status !== "active" || !(out ? isHost(peer) : isClient(peer))) continue;
+    const eligible = subjects.filter(d => d.id !== peer.id);
+    if (!eligible.length) continue;
+    const current = eligible.filter(d => linked(d,peer,out)).length;
+    if (operation === "remove" && !current) continue;
+    const item = identity(peer,true);
+    if (current) item.lastChild.append(node("small","coverage","已有授权 " + current + "/" + eligible.length));
+    const complete = current === eligible.length;
+    const label = checked(field,peer.id,item,operation === "replace" && complete);
+    const box = label.querySelector("input");
+    box.disabled = operation === "add" && complete;
+    entries.push({peer,label,box});
+    list.append(label);
+  }
+  const selected = () => entries.filter(e => e.box.checked).map(e => e.peer.id);
+  const count = node("span","help");
+  const toggle = node("button","subtle");
+  toggle.type = "button";
+  const line = node("div","line pick-tools");
+  line.append(count,toggle);
+  const search = node("input");
+  search.type = "search";
+  search.placeholder = "搜索对端设备";
+  search.setAttribute("aria-label",title + "，搜索对端设备");
+  function visible() {
+    return entries.filter(e => !e.label.hidden && !e.box.disabled);
+  }
+  function update() {
+    const available = visible();
+    const hidden = entries.filter(e => e.label.hidden && e.box.checked).length;
+    count.textContent = "已选 " + selected().length + " 台" + (hidden ? "，其中隐藏 " + hidden + " 台" : "");
+    toggle.disabled = !available.length;
+    toggle.textContent = available.length && available.every(e => e.box.checked) ? "清除当前选择" : "全选当前结果";
+  }
+  toggle.addEventListener("click",() => {
+    const rows = visible();
+    const check = rows.some(e => !e.box.checked);
+    for (const e of rows) e.box.checked = check;
+    section.dispatchEvent(new Event("change",{bubbles:true}));
+  });
+  section.addEventListener("change",update);
+  search.addEventListener("input",() => {
+    for (const e of entries) e.label.hidden = !searchable(e.peer,search.value.trim().toLowerCase());
+    update();
+  });
+  if (entries.length > 5) section.append(search);
+  if (entries.length) section.append(line,list);
+  else section.append(node("p","help",operation === "remove" ? "没有可移除的有效授权。" : "没有符合条件的已启用设备。"));
+  update();
+  return {section,selected};
+}
+
+function accessEditor(direction,back) {
+  const subjects = editing.devices;
+  const tabs = node("div","operations");
+  const holder = node("div");
+  const tip = node("p","help");
+  const next = button("预览调整","primary",() => preview("access",{direction,operation,peers:picker.selected()}));
+  let operation, picker;
+  function update() {
+    next.disabled = !picker.selected().length && operation !== "replace";
+  }
+  function choose(op) {
+    if (op === operation) return;
+    operation = op;
+    for (const tab of tabs.children) tab.setAttribute("aria-pressed",String(tab.dataset.operation === op));
+    tip.className = op === "replace" ? "notice" : "help";
+    tip.textContent = {
+      add:"增加选中的访问关系，保留原有授权。",
+      remove:"只移除勾选的访问关系。安装中的授权会保留。",
+      replace:"仅保留勾选的已启用设备。默认选中所有适用设备共有的授权。空选会清空此方向的有效授权，安装中的授权会保留。"
+    }[op];
+    picker = peerPicker(direction,"peers",direction === "outgoing" ? "选择可访问的设备" : "选择允许访问的设备",op,subjects);
+    holder.replaceChildren(picker.section);
+    update();
+  }
+  for (const [key,text] of Object.entries(operations)) {
+    const tab = button(text,"",() => choose(key));
+    tab.dataset.operation = key;
+    tabs.append(tab);
+  }
+  holder.addEventListener("change",update);
+  choose("add");
+  showDrawer(directions[direction],[groupTitle(subjects),tabs,tip,holder],[cancel(back),next]);
+}
+
+function edgeList(title,edges,kind) {
+  const block = node("section","changes " + kind);
+  block.append(node("strong","",title + " " + edges.length + " 条"));
+  const list = node("ol");
+  for (const [source,target] of edges) {
+    const line = node("li");
+    const account = editing.index.get(target)?.ssh_user;
+    line.append(node("bdi","",reference(source)),node("span","arrow","→"),
+      node("bdi","",(account ? account + "@" : "") + reference(target)));
+    list.append(line);
+  }
+  block.append(list);
+  return block;
+}
+
+function changes(request,data,back) {
+  const {action,ids} = request;
+  const {added,removed,changed,confirmation} = data;
+  const warning = ["reject","revoke"].includes(action) || request.operation === "replace" ||
+    request.mode === "off" || removed.length > 0;
+  const children = [groupTitle(editing.devices,"本次选择")];
+  const details = node("dl","impact");
+  if (action === "access") {
+    row(details,"调整方向",directions[request.direction]);
+    row(details,"操作",operations[request.operation]);
+  } else if (action === "role") {
+    for (const d of editing.devices) row(details,deviceName(d),modes[d.mode] + " → " + modes[request.mode]);
+  } else if (action === "approve") {
+    if (editing.devices[0].attach_to) row(details,"合并到",reference(editing.devices[0].attach_to));
+    else for (const d of editing.devices) row(details,deviceName(d),modes[d.mode]);
+  }
+  row(details,"变动设备",changed.length + " 台");
+  if (data.skipped_self) row(details,"已跳过自连接",data.skipped_self + " 条");
+  children.push(details);
+  if (changed.length && (changed.length !== ids.length || changed.some(id => !ids.includes(id)))) {
+    children.push(node("p","help","涉及设备包括 " + changed.map(reference).join("、")));
+  }
+  if (action === "revoke") {
+    children.push(node("p","notice trouble","撤销后，BaoGate 将停止为所选设备签发新的访问证书。恢复访问需重新接入。"));
+    if (editing.devices.some(d => d.imported)) {
+      children.push(node("p","help","选中项包含已导入的主机。撤销只影响本平台的签发，原有独立管理通道需另行处理。"));
+    }
+  } else if (action === "reject") {
+    children.push(node("p","notice trouble","所选申请将被拒绝，设备不会获得新权限。"));
+  }
+  if (action === "revoke" || removed.length) {
+    children.push(node("p","notice","已签发的证书仍可使用至到期。已经建立的 SSH 连接需另行结束。"));
+  }
+  if (added.length || removed.length) {
+    children.push(node("p","help","箭头从发起连接的设备指向被访问的设备。"));
+    if (removed.length) children.push(edgeList("移除访问",removed,"removed"));
+    if (added.length) children.push(edgeList("新增访问",added,"added"));
+  } else if (action === "approve") {
+    children.push(node("p","help","这次审批不新增访问权限。"));
+  }
+  const apply = button("确认" + verbs[action],warning ? "danger" : "primary",() => {
+    submitBatch({...request,confirmation},false);
+  });
+  const effective = Boolean(changed.length || added.length || removed.length);
+  if (!effective) {
+    children.push(node("p","notice","没有需要更改的项目，请返回调整。"));
+    apply.disabled = true;
+  } else if (warning) {
+    const consent = checked("confirm","ok",node("span","","我已核对所选设备和变更范围"));
+    consent.classList.add("consent");
+    const box = consent.querySelector("input");
+    apply.disabled = true;
+    box.addEventListener("change",() => { apply.disabled = !box.checked; });
+    children.push(consent);
+  }
+  showDrawer("预览" + verbs[action],children,[cancel(back),apply]);
+}
+
+function preview(action,params={},returnToEditor=true) {
+  if (busy || !editing) return;
+  const ids = editing.devices.map(d => d.id);
+  if (!editing.revision) return note("detail-error","缺少设备版本，请关闭后刷新列表。");
+  if (ids.length > maxBatch || !ids.length) return note("detail-error","每次可操作 1 到 100 台设备。");
+  if (["targets","clients","peers"].some(key => params[key]?.length > 512)) {
+    return note("detail-error","每个方向最多选择 512 台对端设备，请缩小范围。");
+  }
+  submitBatch({revision:editing.revision,ids,action,...params,preview:true},returnToEditor);
+}
+
+async function submitBatch(payload,returnToEditor) {
+  if (busy || !editing || !session.authenticated) return;
+  const current = editing;
+  const csrf = session.csrf;
+  const previewing = payload.preview === true;
+  const back = returnToEditor ? backToCurrent() : null;
+  const controls = [...drawer.querySelectorAll("input:enabled,button:enabled,select:enabled")];
+  const active = document.activeElement;
   busy = true;
-  const controls = [...drawer.querySelectorAll("input:enabled, button:enabled")];
-  controls.forEach(btn => { btn.disabled = true; });
-  const original = e.submitter.textContent;
-  e.submitter.textContent = "提交中…";
   note("detail-error");
+  drawer.setAttribute("aria-busy","true");
+  controls.forEach(control => { control.disabled = true; });
   try {
-    const path = "devices/" + encodeURIComponent(id) + "/" + action;
-    await api(path,payload);
-    if (!session.authenticated || editing?.id !== id) return;
+    const result = await api("batch",payload);
+    if (!session.authenticated || session.csrf !== csrf || editing !== current) return;
+    if (previewing) {
+      if (!result.confirmation || ![result.added,result.removed,result.changed].every(Array.isArray)) {
+        throw new Error("预览不完整，请关闭后刷新列表。");
+      }
+      const {preview:unused,...request} = payload;
+      changes(request,result,back);
+      return;
+    }
+    if (!result.ok) throw new Error("提交结果未确认，请关闭后刷新核对。");
     drawer.close();
-    toast({approve:"已批准接入",reject:"已拒绝申请",access:"已保存访问权限",revoke:"已撤销设备"}[action]);
+    selectOnly([]);
+    toast(verbs[payload.action] + "成功，共处理 " + payload.ids.length + " 台设备");
     await sync();
-    if (session.authenticated) {
-      const focusRow = [...byId("rows").querySelectorAll("button")].find(b => b.dataset.id === String(id));
-      (focusRow || byId("heading")).focus({preventScroll:true});
+    if (session.authenticated && session.csrf === csrf) {
+      const first = [...byId("rows").querySelectorAll("button")].find(b => b.dataset.id === payload.ids[0]);
+      (first || byId("heading")).focus({preventScroll:true});
     }
   } catch (err) {
-    if (drawer.open) note("detail-error",err.message);
+    if (!session.authenticated || session.csrf !== csrf || editing !== current) return;
+    if (err.status === 409) {
+      drawer.close();
+      selectOnly([]);
+      toast("设备状态已变化，请重新核对后操作。");
+      await sync();
+    } else {
+      note("detail-error",err.message);
+    }
   } finally {
     busy = false;
-    e.submitter.textContent = original;
-    controls.forEach(btn => { btn.disabled = false; });
+    drawer.removeAttribute("aria-busy");
+    controls.forEach(control => { control.disabled = false; });
+    if (drawer.open && active?.isConnected) active.focus({preventScroll:true});
   }
-});
+}
+
+byId("device-form").addEventListener("submit",event => event.preventDefault());
 
 byId("close").addEventListener("click", () => drawer.close());
 drawer.addEventListener("cancel",e => { if (busy) e.preventDefault(); });
@@ -676,7 +1085,7 @@ drawer.addEventListener("close",() => { if (!drawer.open) editing = null; });
 window.addEventListener("pageshow", e => { if (e.persisted) { lock(); start(); } });
 function refreshIfIdle() {
   if (session.authenticated && !document.hidden && !drawer.open && !byId("refresh").disabled &&
-      !busy && !byId("rows").contains(document.activeElement)) sync();
+      !busy && !state.picked.size && !byId("rows").contains(document.activeElement)) sync();
 }
 document.addEventListener("visibilitychange", async () => {
   if (document.hidden || !session.authenticated) return;
