@@ -47,6 +47,22 @@ def row():
                 principal="baogate-" + "a"*32, user="baogate", ca=key(), aliases=["short"])
 
 
+def windows_row():
+    return dict(row(), platform="Windows", user="build.user-1_test",
+                windows_sid="S-1-5-21-123456-234567-345678-500", accounts=[])
+
+
+def windows_registration():
+    target = windows_row()
+    config = dict(id=target["id"], key=key(), backend="tpm", handle="synthetic-device-handle",
+                  ca_pins=[b.fingerprint(target["ca"])],
+                  join=dict(platform="Windows", mode="client", name=target["name"]))
+    host = dict(user=target["user"], windows_sid=target["windows_sid"], host_key=target["host_key"],
+                port=22222, address="192.168.10.8")
+    trust = {k: target[k] for k in ("user", "principal", "ca")}
+    return config, host, trust
+
+
 def certificate(ca, public, principals, ttl=300, extra=False):
     now = int(time.time())
     obj = (fmt.SSHCertificateBuilder().public_key(fmt.load_ssh_public_key(public.encode()))
@@ -354,6 +370,293 @@ class Tests(unittest.TestCase):
         extra["principal"] = "baogate-" + host["id"]
         with self.assertRaises(b.Error):
             b.targets({})
+
+    def test_windows_target_binding(self):
+        host = windows_row()
+        broker = self.setup_patch(b, "request", return_value={"targets": [host]})
+        rows = b.targets({})
+        self.assertIs(b.select_account(rows, "example"), host)
+        self.assertIs(b.select_account(rows, host["user"] + "@SHORT"), host)
+        for selector in ("Build.user-1_test@example", r"domain\build.user-1_test@example", "guest@example"):
+            with self.assertRaises(b.Error):
+                b.select_account(rows, selector)
+        extra = dict(id="b"*32, user="guest", principal="baogate-" + "b"*32, ca=host["ca"])
+        invalid = [dict(platform="windows"), dict(platform="Linux"), dict(account="b"*32),
+                   dict(accounts=[extra]), dict(accounts=None), dict(principal="other-host")]
+        invalid += [dict(user=u) for u in (None, "user.", "a"*21, "Build", r"host#\user", "a@b", "u&v",
+                                          "-bad", ".user", "u$er", "u ser", "u\n", "\u0131")]
+        invalid += [dict(windows_sid=s) for s in (None, "", "S-1-5-18", "S-1-5-21-1-2-3",
+                    "S-1-5-21-1-2-3-0", "S-1-5-21-1-2-3-0500", "S-1-5-21-1-2-3-4294967296",
+                    "S-1-5-21-1-2-3-500\n", "S-1-5-21-4294967296-2-3-500")]
+        for changes in invalid:
+            with self.subTest(changes=changes):
+                broker.return_value = {"targets": [dict(host, **changes)]}
+                with self.assertRaises(b.Error):
+                    b.targets({})
+        for absent in ("platform", "windows_sid"):
+            broker.return_value = {"targets": [{k: v for k, v in host.items() if k != absent}]}
+            with self.assertRaises(b.Error):
+                b.targets({})
+        broker.return_value = {"targets": [dict(row(), accounts=[dict(extra, windows_sid=host["windows_sid"])])]}
+        with self.assertRaises(b.Error):
+            b.targets({})
+        broker.return_value = {"targets": [dict(row(), user=host["user"])]}
+        with self.assertRaises(b.Error):
+            b.targets({})
+
+    def test_single_domain_sam_binding_only_on_windows(self):
+        config, host, trust = windows_registration()
+        broker = self.setup_patch(b, "request")
+        sources = ["10.1.1.4"]
+        for user in ("build.user", r"lab-1\build.user", "a"*15 + "\\" + "b"*20):
+            target = dict(windows_row(), user=user)
+            broker.return_value = {"targets": [target]}
+            rows = b.targets({})
+            self.assertIs(b.select_account(rows, user + "@example"), target)
+            self.assertIs(b.select_account(rows, "short"), target)
+            plan = b.windows_install_plan(config, dict(host, user=user), dict(trust, user=user), sources)
+            self.assertEqual(plan["user"], user)
+            if "\\" in user:
+                for other in (user.upper(), user.split("\\")[-1], "other\\" + user.split("\\")[-1]):
+                    with self.assertRaises(b.Error):
+                        b.select_account(rows, other + "@example")
+                    with self.assertRaises(b.Error):
+                        b.windows_install_plan(config, dict(host, user=user), dict(trust, user=other), sources)
+        for user in (r"\sam", "domain\\", r"domain\\sam", r"dom\sub\sam", r"DOM\sam", r"dom\Sam",
+                     r"domain.example\sam", r"*\sam", r"dom\*", r"do?m\sam", r"dom\sa?", r"dom\sa[m]",
+                     r".\sam", r"-dom\sam", r"dom-\sam", r"_dom\sam", "a"*16 + r"\sam", "dom/sam", r"azuread\sam",
+                     r"dom\sam@realm", r"dom\sa m", r"dom\sam.", "dom\\sam\n"):
+            broker.return_value = {"targets": [dict(windows_row(), user=user)]}
+            with self.subTest(user=user), self.assertRaises(b.Error):
+                b.targets({})
+            with self.subTest(plan_user=user), self.assertRaises(b.Error):
+                b.windows_install_plan(config, dict(host, user=user), dict(trust, user=user), sources)
+        for linux in (row(), dict(row(), platform="Linux")):
+            broker.return_value = {"targets": [dict(linux, user=r"dom\sam")]}
+            with self.assertRaises(b.Error):
+                b.targets({})
+            with self.assertRaises(b.Error):
+                b.select_account([linux], r"dom\sam@example")
+
+    def test_windows_install_plan_public_fields_and_scope(self):
+        config, host, trust = windows_registration()
+        sources = ["192.168.10.11", "10.14.1.0/24", "172.31.4.9/32", "192.168.10.11/32"]
+        plan = b.windows_install_plan(config, host, dict(trust, ignored="server-extra"), sources)
+        self.assertEqual(plan, dict(user=host["user"], sid=host["windows_sid"], port=22222,
+                                   address=host["address"], host_key=host["host_key"], ca=trust["ca"],
+                                   principal=trust["principal"],
+                                   sources=["10.14.1.0/24", "172.31.4.9/32", "192.168.10.11/32"]))
+        for private in (config["handle"], config["key"], "server-extra"):
+            self.assertNotIn(private, json.dumps(plan))
+        for bad in ([], [0x0a010101], ("10.1.1.1",), [f"10.1.1.{i}" for i in range(1, 18)],
+                    ["0.0.0.0/0"], ["::/0"], ["fc00::/7"],
+                    ["192.168.0.0/15"], ["172.15.0.1"], ["172.32.0.1"], ["192.168.1.15/24"],
+                    ["127.0.0.1"], ["169.254.0.1"], ["10.0.0.1", "192.0.2.4"], ["10.1.1.1;echo"]):
+            with self.subTest(sources=bad), self.assertRaises((b.Error, ValueError)):
+                b.windows_install_plan(config, host, trust, bad)
+        for address in ("0.0.0.0", "127.0.0.1", "::1", "192.0.2.4", "10.1.1.0/24", "10.1.1.1;exit"):
+            with self.subTest(address=address), self.assertRaises((b.Error, ValueError)):
+                b.windows_install_plan(config, dict(host, address=address), trust, sources)
+        for port in (22, 1023, 65536, True, 22222.0):
+            with self.subTest(port=port), self.assertRaises(b.Error):
+                b.windows_install_plan(config, dict(host, port=port), trust, sources)
+        for port in (1024, 65535):
+            self.assertEqual(b.windows_install_plan(config, dict(host, port=port), trust, sources)["port"], port)
+
+    def test_windows_install_plan_rejects_substituted_trust(self):
+        config, host, trust = windows_registration()
+        sources = ["10.14.1.4"]
+        for change in (dict(user="other"), dict(principal="baogate-" + "b"*32),
+                       dict(principal=trust["principal"] + ",root"), dict(ca=key())):
+            with self.subTest(change=change), self.assertRaises(b.Error):
+                b.windows_install_plan(config, host, dict(trust, **change), sources)
+        for ca in (config["key"], host["host_key"]):
+            with self.assertRaises(b.Error):
+                b.windows_install_plan(dict(config, ca_pins=[]), host, dict(trust, ca=ca), sources)
+        for ident in ("abc", "A"*32, "a"*32 + ",other"):
+            with self.assertRaises(b.Error):
+                b.windows_install_plan(dict(config, id=ident), host,
+                                       dict(trust, principal="baogate-" + ident), sources)
+        for change in (dict(windows_sid="S-1-5-18"), dict(windows_sid="S-1-5-21-1-2-3-4294967296"),
+                       dict(user="Build"), dict(user=r"domain\user\extra"), dict(user="user."),
+                       dict(host_key=config["key"]),
+                       dict(host_key=host["host_key"] + " comment"), dict(accounts=[{"user": "other"}])):
+            with self.subTest(change=change), self.assertRaises((b.Error, ValueError)):
+                altered = dict(host, **change)
+                b.windows_install_plan(config, altered, dict(trust, user=altered["user"]), sources)
+
+    def windows_host_fixture(self):
+        # Simulate the original approved Windows user. No native directory,
+        # account, key store, UAC, gateway, listener or executable is queried.
+        config, host, trust = windows_registration()
+        args = types.SimpleNamespace(wait=0, port=host["port"], address=host["address"],
+                                     allow_from=["10.14.1.4"])
+        status = dict(id=config["id"], fingerprint=b.fingerprint(config["key"]), status="active",
+                      role="client", mode="client", name=config["join"]["name"])
+        info = dict(user=host["user"], windows_sid=host["windows_sid"], service=False)
+        root = self.path.parent
+        staged = root / "windows_host_ed25519"
+        staged.write_bytes(b"synthetic")
+        staged.with_suffix(".pub").write_text(host["host_key"] + " test\n", encoding="ascii")
+        ssh = root / "OpenSSH"
+        ssh.mkdir()
+        for name in ("sshd.exe", "ssh-keygen.exe", "ssh-keyscan.exe"):
+            (ssh / name).touch()
+        self.setup_patch(b, "os", types.SimpleNamespace(name="nt", path=b.os.path))
+        self.setup_patch(b, "system_directory", return_value=root)
+        self.setup_patch(b, "private_check", side_effect=lambda p: self.assertEqual(p.parent, root))
+        self.setup_patch(b, "windows_info", return_value=info)
+        self.setup_patch(b, "save", side_effect=lambda path, data, initial: path.write_text(
+            json.dumps(data), encoding="utf-8"))
+        self.setup_patch(b, "start_windows_service")
+        self.setup_patch(b, "request")
+        return args, config, host, trust, status, info, staged
+
+    def test_windows_host_requires_approval(self):
+        args, config, host, trust, status, info, staged = self.windows_host_fixture()
+        for changed in (dict(role="off"), dict(status="revoked"), dict(status="pending"),
+                        dict(fingerprint=b.fingerprint(key())), dict(id="b"*32)):
+            b.request.return_value = dict(status, **changed)
+            with self.assertRaises(b.Error):
+                b.windows_host(args, config, self.path)
+        b.windows_info.assert_not_called()
+        b.request.reset_mock()
+        b.request.side_effect = [status, {"status": "pending"}]
+        self.assertEqual(b.windows_host(args, config, self.path), 2)
+        self.assertEqual([c.args[1] for c in b.request.call_args_list],
+                         [{"op": "status"}, dict(host, op="host_request")])
+        b.request.reset_mock()
+        args.wait = 30
+        b.request.side_effect = [status, {"status": "pending"}, {"status": "rejected"}]
+        with patch.object(b.time, "sleep"), self.assertRaises(b.Error):
+            b.windows_host(args, config, self.path)
+        self.assertEqual([c.args[1]["op"] for c in b.request.call_args_list],
+                         ["status", "host_request", "host_status"])
+        args.wait = 0
+        info["service"] = True
+        b.request.side_effect = [status, dict(status="installing", trust=trust)]
+        with self.assertRaises(b.Error):
+            b.windows_host(args, config, self.path)
+        self.assertTrue(staged.exists())
+        b.save.assert_not_called()
+        b.start_windows_service.assert_not_called()
+        b.subprocess.run.assert_not_called()
+
+    def test_windows_host_cannot_replace_identity_or_activate_on_failure(self):
+        args, config, host, trust, status, info, staged = self.windows_host_fixture()
+        for changes in (dict(platform="Linux"), dict(mode="target"), dict(mode="both")):
+            with self.assertRaises(b.Error):
+                b.windows_host(args, dict(config, join=dict(config["join"], **changes)), self.path)
+        b.request.assert_not_called()
+        approval = dict(status="installing", trust=trust)
+        b.request.side_effect = [status, dict(approval, trust=dict(trust, user="other"))]
+        with self.assertRaises(b.Error):
+            b.windows_host(args, config, self.path)
+        b.save.assert_not_called()
+        b.start_windows_service.assert_not_called()
+        b.request.reset_mock()
+        b.request.side_effect = [status, approval]
+        b.start_windows_service.side_effect = b.Error("simulated installation failure")
+        with self.assertRaisesRegex(b.Error, "simulated installation failure"):
+            b.windows_host(args, config, self.path)
+        self.assertTrue(staged.exists())
+        self.assertEqual([c.args[1]["op"] for c in b.request.call_args_list], ["status", "host_request"])
+        b.subprocess.run.assert_not_called()
+
+    def test_windows_host_verifies_listener_before_activation_and_reuses_plan(self):
+        args, config, host, trust, status, info, staged = self.windows_host_fixture()
+        approval = dict(status="installing", trust=trust)
+        plan = b.windows_install_plan(config, host, trust, args.allow_from)
+        b.request.side_effect = [status, approval]
+        wrong = f"[{args.address}]:{args.port} {key()}\n".encode("ascii")
+        b.subprocess.run.side_effect = [types.SimpleNamespace(returncode=0, stdout=wrong)]
+        with self.assertRaisesRegex(b.Error, "host key"):
+            b.windows_host(args, config, self.path)
+        b.start_windows_service.assert_called_once_with(plan)
+        self.assertEqual([c.args[1]["op"] for c in b.request.call_args_list], ["status", "host_request"])
+        self.assertTrue(staged.is_file())
+        info["service"] = True
+        args.allow_from = ["10.14.1.0/24"]
+        b.request.side_effect = [status, approval]
+        with self.assertRaisesRegex(b.Error, "parameters changed"):
+            b.windows_host(args, config, self.path)
+        args.allow_from = ["10.14.1.4"]
+        b.request.side_effect = [status, approval, {"status": "active"}]
+        good = f"[{args.address}]:{args.port} {host['host_key']}\n".encode("ascii")
+        b.subprocess.run.side_effect = [types.SimpleNamespace(returncode=0, stdout=good)]
+        self.assertEqual(b.windows_host(args, config, self.path), 0)
+        self.assertEqual(b.request.call_args.args[1], dict(host, op="host_installed"))
+        self.assertFalse(staged.exists())
+        self.assertTrue(staged.with_suffix(".pub").is_file())
+        b.start_windows_service.assert_called_once_with(plan)
+        b.save.assert_called_once()
+
+    def test_windows_doctor_and_go(self):
+        ca = ed()
+        host = dict(windows_row(), ca=b.public(ca.public_key()))
+        pinned = {"ca_pins": [b.fingerprint(host["ca"])]}
+
+        def sign(config, req):
+            self.assertEqual(set(req), {"op", "target", "public_key"})
+            self.assertEqual(req["target"], host["id"])
+            return {"certificate": certificate(ca, req["public_key"], [host["principal"]])}
+
+        broker = self.setup_patch(b, "request", side_effect=sign)
+        with self.assertRaisesRegex(b.Error, "CA fingerprint"):
+            b.connect({"ca_pin": b.fingerprint(key())}, host, True, [])
+        with self.assertRaises(b.Error):
+            b.connect(pinned, dict(host, windows_sid=None), True, [])
+        for command in ([""], ["app", "a\0b"], ["app", "a"*5000]):
+            with self.assertRaises(b.Error):
+                b.connect(pinned, host, False, command)
+        broker.assert_not_called()
+        user, sid = host["user"], host["windows_sid"]
+        good = user + "\r\n" + sid + "\r\n"
+        for code, stdout in [(0, good), (1, good), (0, good.replace(user, "other")), (0, good.upper()),
+                             (0, good.replace("-500", "-501")), (0, user + "\n0\n"), (0, good + "junk\n")]:
+            with patch.object(b.subprocess, "run", return_value=types.SimpleNamespace(
+                    returncode=code, stdout=stdout)) as run:
+                if stdout == good and not code:
+                    self.assertEqual(b.connect(pinned, host, True, []), 0)
+                    self.assertIn(sid, sys.stdout.getvalue())
+                else:
+                    with self.assertRaisesRegex(b.Error, "SID mismatch"):
+                        b.connect(pinned, host, True, [])
+                args = run.call_args.args[0]
+                self.assertIn("StrictHostKeyChecking=yes", args)
+                self.assertIn("HostKeyAlgorithms=ssh-ed25519", args)
+                self.assertEqual(args[-4:-1], ["-l", user, host["address"]])
+                self.assertEqual(args[-1], b.encoded_powershell(b._WINDOWS_DOCTOR))
+                script = base64.b64decode(args[-1].split()[-1], validate=True).decode("utf-16le")
+                for part in ("WindowsIdentity]::GetCurrent()", "[Environment]::MachineName", ".User.Value"):
+                    self.assertIn(part, script)
+                for forbidden in ("id -un", user, sid):
+                    self.assertNotIn(forbidden, script)
+        domain_host = dict(host, user="lab\\" + user)
+        for actual in (domain_host["user"], "other\\" + user, user):
+            result = types.SimpleNamespace(returncode=0, stdout=f"{actual}\n{sid}\n")
+            with patch.object(b.subprocess, "run", return_value=result) as run:
+                if actual == domain_host["user"]:
+                    self.assertEqual(b.connect(pinned, domain_host, True, []), 0)
+                else:
+                    with self.assertRaisesRegex(b.Error, "SID mismatch"):
+                        b.connect(pinned, domain_host, True, [])
+                self.assertEqual(run.call_args.args[0][-4:-1], ["-l", domain_host["user"], host["address"]])
+        params = ["tool.exe", "space here", "x;y", "a'\"b", "$env:PATH", "& exit 8", ""]
+        with patch.object(b.subprocess, "call", return_value=17) as call:
+            self.assertEqual(b.connect(pinned, host, False, []), 17)
+            self.assertEqual(call.call_args.args[0][-3:], ["-l", user, host["address"]])
+            self.assertEqual(b.connect(pinned, host, False, params), 17)
+            text = call.call_args.args[0][-1]
+            self.assertRegex(text, r"\Apowershell\.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand [a-zA-Z0-9+/]+=*\Z")
+            script = base64.b64decode(text.split()[-1]).decode("utf-16le")
+            for param in params[:-1]:
+                self.assertNotIn(param, script)
+                self.assertIn(b.b64(param.encode()), script)
+            self.assertIn(b.b64(b.subprocess.list2cmdline(params[1:]).encode()), script)
+            self.assertIn("UseShellExecute = $false", script)
+            self.assertNotIn("Invoke-Expression", script)
+        self.assertEqual(list(self.path.parent.iterdir()), [])
 
     def test_sshd_policies(self):
         b.sshd_policy(SSHD)

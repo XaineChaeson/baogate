@@ -31,6 +31,8 @@ const statuses = {active: "已启用", pending: "待审批", installing: "安装
 const actions = {setup: "绑定管理员通行密钥", login: "管理员登录", import: "导入主机", join: "提交接入申请",
   account_register: "添加登录账号", account_access: "调整账号权限", account_remove: "移除登录账号",
   account_default: "迁移默认登录账号", added: "添加访问授权", removed: "移除访问授权", attach: "补登记发起身份",
+  host_request: "申请 Windows 接收权限", host_approve: "批准 Windows 接收申请",
+  host_reject: "拒绝 Windows 接收申请", host_installed: "Windows 接收服务安装完成",
   admin_reset: "重置管理员登录方式", role: "调整连接模式",
   approve: "批准接入", reject: "拒绝申请", revoke: "撤销设备", activate: "启用设备", access: "更新访问权限", sign: "签发 SSH 证书"};
 const session = {authenticated: false, setup: false, oidc: false, csrf: ""};
@@ -40,10 +42,14 @@ const drawer = byId("drawer");
 const label = (map, key, fallback) => Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback;
 const isClient = d => ["client", "both"].includes(d.mode);
 const isHost = d => ["target", "both"].includes(d.mode);
-const canSelect = d => ["pending", "active", "installing"].includes(d.status);
+const isWindows = d => /^windows/i.test(d.platform || "") || Boolean(d.windows_sid || d.host_request);
+const hasReceiver = d => Boolean(d.can_receive && (!isWindows(d) || (d.windows_sid && !d.host_request)));
+const hostPending = d => d.status === "active" && d.host_request?.status === "pending";
+const canSelect = d => ["pending", "active", "installing"].includes(d.status) &&
+  !(state.filter === "pending" && hostPending(d));
 const isPaused = d => d?.status === "active" && d.mode === "off";
 const sameType = (a,b) => a.status === b.status && a.mode === b.mode &&
-  a.can_initiate === b.can_initiate && a.can_receive === b.can_receive && !!a.attach_to === !!b.attach_to;
+  a.can_initiate === b.can_initiate && hasReceiver(a) === hasReceiver(b) && !!a.attach_to === !!b.attach_to;
 const maxBatch = 100;
 let editing = null;
 let busy = false;
@@ -360,6 +366,8 @@ function identity(d, small = false, showAccount = true) {
   }
   if (meta.textContent) text.append(meta);
   if (d.attach_to) text.append(node("small","attach","补登记发起身份"));
+  if (hostPending(d)) text.append(node("small","attach","接收申请待审批"));
+  if (d.host_request?.status === "installing") text.append(node("small","install-note","等待接收服务安装确认"));
   group.append(glyph, text);
   return group;
 }
@@ -372,14 +380,15 @@ function status(d,peer=false) {
 }
 
 function capability(d) {
-  if (d.can_initiate && d.can_receive) return "发起、接收";
+  if (d.can_initiate && hasReceiver(d)) return "发起、接收";
   if (d.can_initiate) return "发起";
-  if (d.can_receive) return "接收";
+  if (hasReceiver(d)) return "接收";
   return "未登记";
 }
 
 function matches(d, filter) {
   if (filter === "all") return true;
+  if (filter === "pending" && hostPending(d)) return true;
   if (filter === "other") return !["pending","active"].includes(d.status);
   return d.status === filter;
 }
@@ -392,6 +401,8 @@ function modeMatches(d, mode) {
 
 function searchable(d, query) {
   return !query || [deviceName(d),d.platform,address(d),d.fingerprint,d.host_fingerprint,d.ssh_user,
+    d.windows_sid,d.host_request?.user,d.host_request?.windows_sid,d.host_request?.host_fingerprint,
+    d.host_request && address(d.host_request),
     ...(d.accounts || []).map(account => account.user)].some(
     value => String(value || "").toLowerCase().includes(query));
 }
@@ -422,8 +433,9 @@ function renderDevices() {
     b.querySelector("span").textContent = selected.filter(d => matches(d,k)).length;
   }
   const rank = {pending:0, installing:1, active:2};
+  const priority = d => hostPending(d) ? 0 : label(rank,d.status,3);
   const visible = selected.filter(d => matches(d,state.filter)).sort((a,b) =>
-    label(rank,a.status,3) - label(rank,b.status,3) || b.created - a.created || String(deviceName(a)).localeCompare(deviceName(b))
+    priority(a) - priority(b) || b.created - a.created || String(deviceName(a)).localeCompare(deviceName(b))
   );
   state.visible = visible.filter(canSelect);
   const list = document.createDocumentFragment();
@@ -434,6 +446,7 @@ function renderDevices() {
     const box = choice.querySelector("input");
     box.disabled = !canSelect(d);
     if (d.attach_to) choice.title = "仅可与其他补登记申请一起审批";
+    if (hostPending(d) && box.disabled) choice.title = "Windows 接收申请需逐台审批";
     box.setAttribute("aria-label","选择 " + deviceName(d));
     box.addEventListener("change",() => {
       if (box.checked) state.picked.add(d.id);
@@ -456,13 +469,20 @@ function renderDevices() {
     const seen = node("td","seen");
     seen.append(dateTime(d.last_seen));
     const controls = node("td","row-action");
-    const pending = d.status === "pending";
-    const open = button(pending ? "审批" : "详情", pending ? "primary" : "subtle", () => openDetails(d));
+    const pending = d.status === "pending" || hostPending(d);
+    const open = button(pending ? "审批" : "详情", pending ? "primary" : "subtle", () => {
+      if (hostPending(d)) {
+        if (busy) return;
+        begin([d]);
+        return hostReview(d,() => openDetails(d));
+      }
+      openDetails(d);
+    });
     open.dataset.id = d.id;
     open.setAttribute("aria-label", open.textContent + " " + deviceName(d));
     if (!pending) open.append(icon("more"));
     tr.addEventListener("click", e => {
-      if (!e.target.closest("button,.pick") && !window.getSelection()?.toString()) open.click();
+      if (!e.target.closest("button,.pick") && !window.getSelection()?.toString()) openDetails(d);
     });
     controls.append(open);
     tr.append(pick,name,role,addr,current,seen,controls);
@@ -664,6 +684,7 @@ function deviceInfo(d) {
   }
   row(info,"SSH 地址",address(d));
   if (sshUser(d)) row(info,"默认 SSH 账号",accountName(sshUser(d)));
+  if (d.windows_sid) row(info,"Windows 账号 SID",d.windows_sid);
   row(info,"登记时间",dateTime(d.created));
   row(info,"最近活动",dateTime(d.last_seen));
   return info;
@@ -723,8 +744,25 @@ function groupTitle(devices, prefix="已选") {
 function missingCapabilities(d,mode="both") {
   const reasons = [];
   if (isClient({mode}) && !d.can_initiate) reasons.push("缺少发起密钥");
-  if (isHost({mode}) && !d.can_receive) reasons.push("缺少 SSH 主机信息");
+  if (isHost({mode}) && !hasReceiver(d)) {
+    reasons.push(hostPending(d) ? "接收申请待审批" : d.host_request?.status === "installing" ?
+      "等待安装确认" : isWindows(d) ? "未登记 Windows 接收服务" : "缺少 SSH 主机信息");
+  }
   return reasons.join("、");
+}
+
+function windowsInstructions() {
+  const commands = printKey("在原 Windows 设备上运行",
+    "python client/baogate.py --server " + location.origin +
+    " windows-host --address <稳定可达 IP> --allow-from <允许的私网来源网段>");
+  const box = node("div","windows-steps");
+  box.append(
+    node("p","help","请先安装 Windows OpenSSH 客户端和服务端，无需启动原 sshd。用原登记账号运行，安装独立服务时由同一账号确认 UAC。支持本地账号和已加入 AD 域的域账号。"),
+    commands,
+    node("p","help","把两个占位符分别替换为设备的稳定可达 IP 和允许连接的私网来源网段。多个来源可重复传入 --allow-from。"),
+    node("p","help","请在待审批列表中逐台核对账号、SID 和两项指纹。批准后等待本机安装确认，中断时用原命令续办。后台不会自动开放端口。安装完成后再调整连接模式和访问权限。")
+  );
+  return box;
 }
 
 function capabilityHelp(devices) {
@@ -739,7 +777,7 @@ function capabilityHelp(devices) {
   }
   const instructions = node("details","enroll-steps");
   instructions.append(node("summary","","查看补登记步骤"));
-  const old = limited.filter(d => !d.can_initiate && d.imported && !d.fingerprint);
+  const old = limited.filter(d => !d.can_initiate && d.imported && !d.fingerprint && !isWindows(d));
   if (old.length) {
     instructions.append(node("p","help","在对应的 Linux 主机上分别运行下方命令。回到待审批列表，逐台核对设备和 SSH 主机指纹，再批准补登记。合并后原模式和授权不变，按需另行调整模式。"));
     for (const d of old) {
@@ -753,13 +791,71 @@ function capabilityHelp(devices) {
   if (limited.some(d => !d.can_initiate && !old.includes(d))) {
     instructions.append(node("p","help","发起连接需要本机持有已登记的设备密钥。请在设备上核对接入工具的运行用户、原有密钥和登记状态。管理页无法代替本机生成身份。"));
   }
-  if (limited.some(d => !d.can_receive)) {
+  const windows = limited.filter(d => isWindows(d) && !hasReceiver(d));
+  if (windows.length) {
+    if (devices.length > 1) instructions.append(node("p","help","Windows · " + windows.map(deviceName).join("、")));
+    instructions.append(windowsInstructions());
+  }
+  if (limited.some(d => !isWindows(d) && !d.can_receive)) {
     instructions.append(node("p","help","接收入站连接需要受支持的 Linux 主机、运行中的 SSH 服务、可达地址和 SSH 主机公钥。原设备仅登记了发起身份时，先在本机核对这些条件。管理页不能远程安装 SSH 或直接开启入站。"));
     instructions.append(node("p","help","以下命令仅适用于首次接入的新 Linux 主机。将 <可达 IP> 替换为实际地址，一次登记发起和接收能力，初始仅接收。已有设备请勿重复申请。"),
       printKey("新 Linux 主机首次登记","sudo -H python3 client/baogate.py --server " + location.origin + " join --address <可达 IP>"));
   }
   box.append(instructions);
   return [box];
+}
+
+function hostDecision(d,action) {
+  if (!editing?.revision || editing.devices.length !== 1 || editing.devices[0] !== d || !hostPending(d)) {
+    return note("detail-error","接收申请已变化，请刷新后重试。");
+  }
+  submitChange("hosts",{revision:editing.revision,target:d.id,action});
+}
+
+function hostInfo(request) {
+  const info = node("dl","host-fields");
+  row(info,"申请地址",address(request));
+  row(info,"本机登录名",request.user);
+  row(info,"账号 SID",request.windows_sid);
+  return info;
+}
+
+function hostReview(d,back) {
+  const request = d.host_request;
+  if (!hostPending(d) || busy) return;
+  const children = [
+    hero(d),node("p","notice","请与这台 Windows 设备上的申请信息逐项核对。批准后仍需等待本机安装确认，当前发起权限和已有授权不变。"),
+    hostInfo(request)
+  ];
+  if (d.fingerprint) children.push(printKey("设备公钥指纹",d.fingerprint));
+  if (request.host_fingerprint) children.push(printKey("SSH 主机指纹",request.host_fingerprint));
+  const approve = button("批准申请","primary",() => hostDecision(d,"approve"));
+  approve.disabled = true;
+  if (d.fingerprint && request.host_fingerprint && request.user && request.windows_sid && request.address && request.port) {
+    const check = checked("host-verified",d.id,node("span","","我已核对设备公钥指纹、SSH 主机指纹、本机登录名和账号 SID"));
+    check.classList.add("consent");
+    check.addEventListener("change",event => { approve.disabled = !event.target.checked; });
+    children.push(check);
+  } else children.push(node("p","notice trouble","申请信息不完整，无法批准。请在原设备上核对接收配置。"));
+  const reject = button("拒绝","danger-quiet",() => {
+    const warning = node("p","notice trouble","只拒绝这次接收申请。设备将保留原有身份、连接模式和访问权限。");
+    showDrawer("拒绝 Windows 接收申请",[hero(d),hostInfo(request),warning],
+      [cancel(backToCurrent()),button("确认拒绝","danger",() => hostDecision(d,"reject"))]);
+  });
+  showDrawer("审核 Windows 接收申请",children,[cancel(back),reject,approve]);
+}
+
+function hostProgress(d) {
+  const panel = node("section","host-progress");
+  const pending = hostPending(d);
+  panel.append(node("strong","",pending ? "Windows 接收申请待审批" : "已批准，等待本机安装确认"),
+    hostInfo(d.host_request));
+  if (pending) {
+    panel.append(button("审核接收申请","primary",() => hostReview(d,backToCurrent())));
+  } else {
+    panel.append(node("p","help","安装确认前不能开启接收。现有发起权限继续有效。若安装中断，请在原设备上使用相同的 windows-host 命令续办。"));
+  }
+  return panel;
 }
 
 function begin(devices) {
@@ -788,6 +884,7 @@ function openDetails(d) {
   if (d.status === "installing") children.push(node("p","notice","等待设备安装 SSH 信任并报告完成。安装成功后才能调整连接模式，请另行测试实际连接。"));
   if (isPaused(d)) children.push(node("p","notice","暂停期间不签发新证书。以下授权仍保留，恢复后可按原模式使用。"));
   if (active) {
+    if (d.host_request) children.push(hostProgress(d));
     const edit = button("调整模式","",() => roleEditor(backToCurrent()));
     children.push(edit,...capabilityHelp([d]));
   }
@@ -819,15 +916,17 @@ function canManageAccounts(d) {
 
 function accountList(d) {
   const section = node("section","scope logins");
-  const accounts = d.accounts || [];
+  const accounts = isWindows(d) ? [] : d.accounts || [];
   const title = node("div","line");
   title.append(node("strong","","登录账号"));
   const editable = canManageAccounts(d);
-  if (editable && accounts.length < 64) {
+  if (!isWindows(d) && editable && accounts.length < 64) {
     title.append(button("添加账号","subtle",() => registerAccount(d,backToCurrent())));
   }
-  section.append(title,node("p","help","每个系统账号独立授权，连接时使用 账号@设备名。"));
-  if (!editable) section.append(node("p","help","主机启用并允许被访问后才能更改账号。"));
+  section.append(title,node("p","help",isWindows(d) ?
+    "Windows 仅允许使用已绑定 SID 的本地或 AD 域账号，暂不支持额外账号。" :
+    "每个系统账号独立授权，连接时使用 账号@设备名。"));
+  if (!editable) section.append(node("p","help","开启接收后可管理此账号的访问权限。"));
   else if (accounts.length >= 64) section.append(node("p","help","这台主机已达到 64 个额外账号的上限。"));
   function entry(user,count,account) {
     const line = node("div","line login-row");
@@ -851,7 +950,7 @@ function accountList(d) {
 }
 
 function changeAccount(d,action,fields) {
-  if (!editing?.revision || editing.devices.length !== 1 || editing.devices[0] !== d || !canManageAccounts(d)) {
+  if (!editing?.revision || editing.devices.length !== 1 || editing.devices[0] !== d || isWindows(d) || !canManageAccounts(d)) {
     return note("detail-error","主机状态已变化，请刷新后重试。");
   }
   submitChange("accounts",{revision:editing.revision,target:d.id,action,...fields});
@@ -1388,7 +1487,9 @@ async function submitChange(endpoint,payload,returnToEditor=false) {
     drawer.close();
     selectOnly([]);
     const accountChange = endpoint === "accounts";
-    toast(accountChange ? actions["account_" + payload.action] + "成功" :
+    if (endpoint === "hosts") {
+      toast(payload.action === "approve" ? "已批准接收申请，等待 Windows 本机安装确认。" : "已拒绝接收申请，原有授权不变。");
+    } else toast(accountChange ? actions["account_" + payload.action] + "成功" :
       verbs[payload.action] + "成功，共处理 " + payload.ids.length + " 台设备");
     await sync();
     if (session.authenticated && session.csrf === csrf) {
@@ -1401,7 +1502,7 @@ async function submitChange(endpoint,payload,returnToEditor=false) {
           return;
         }
       }
-      const target = accountChange ? payload.target : payload.ids[0];
+      const target = endpoint === "batch" ? payload.ids[0] : payload.target;
       const first = [...byId("rows").querySelectorAll("button")].find(b => b.dataset.id === target);
       (first || byId("heading")).focus({preventScroll:true});
     }

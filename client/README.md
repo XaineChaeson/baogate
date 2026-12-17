@@ -12,8 +12,9 @@ python baogate.py --server https://gateway.example.org join
 
 Without an address this requests outbound client access only. The same
 applies when a site launcher first calls `join` on your behalf during `go`.
-Neither path installs SSH trust or starts an SSH server. Windows supports
-client enrollment only. For a new Linux machine that may need to receive
+Neither path installs SSH trust or starts an SSH server. An approved Windows
+client can later [add a Windows SSH listener](#add-a-windows-ssh-listener).
+For a new Linux machine that may need to receive
 connections later, use [full Linux enrollment](#enroll-an-existing-linux-ssh-login)
 from the start.
 
@@ -41,9 +42,9 @@ python baogate.py go DevUser@build-host uname -a
 ```
 
 Use a target name or one of its aliases. A bare name selects the granted
-default login. For an additional account, specify `user@target` exactly as
+default login. For an additional Linux account, specify `user@target` exactly as
 shown by `list`. If there is no default grant, a bare name is rejected.
-`doctor` checks the reported login and numeric UID. Root must have UID 0.
+On Linux, `doctor` checks the reported login and numeric UID. Root must have UID 0.
 Ordinary accounts may have additional groups. Dedicated legacy accounts
 also undergo a strict group check.
 
@@ -117,6 +118,67 @@ the script leaves existing ACLs and device keys in place. On Unix, protect
 `~/.baogate` (0700) and its `device.json` (0600). The latter contains a
 private key. Never share this file. Programs running as the same OS user can
 request signatures. Revoke lost or compromised devices on the server.
+
+## Add a Windows SSH listener
+
+Start with an active Windows device enrolled through `join` in `client` mode.
+Sign in as the original Windows user. This user needs local administrator
+rights and must approve UAC under the same security identifier (SID).
+Grant access only to clients you trust with that administrator account.
+
+- An enabled local account uses its Windows SAM login in lowercase.
+- An Active Directory account requires a domain-joined host and a reachable
+  domain controller. The current user's lowercase `domain\samaccountname`
+  must resolve to the current SID and back to that same account. Verify
+  that the gateway, client and installer all support domain logins. Test SSH
+  with `doctor` on a real domain member before rollout.
+
+Only the current account is supported. Wildcards, Microsoft Entra ID logins
+and additional SSH accounts are unsupported.
+
+Install the Windows OpenSSH Client and Server features. Keep the matching
+`windows-host.ps1` beside `baogate.py` in a trusted directory. Run the
+following in a normal PowerShell window as the enrolled user. Replace the
+example addresses with a stable private IPv4 address already assigned to
+this machine and the source address the host sees for an authorized peer.
+
+```powershell
+python .\baogate.py windows-host --address 10.20.30.40 --allow-from 10.20.30.41/32 --wait 0
+```
+
+Use RFC 1918 addresses. Repeat `--allow-from` for up to 16 private source
+networks, preferably individual `/32` addresses. The default TCP port is
+`22222`. Use `--port` to choose an unused port from 1024 through 65535.
+
+1. With `--wait 0` the first request exits with code 2 while pending. In the
+   dashboard, compare the device and SSH host fingerprints, account, SID,
+   address and port with the local machine before approving the host request.
+2. Rerun the same command after approval and accept the installer UAC prompt
+   under the same account. The default wait is five minutes. If approval
+   arrives during that time, installation can continue automatically.
+3. The installer creates a separate `BaoGateSSH` service, Ed25519 host key,
+   certificate trust file and scoped firewall rule. It leaves the ordinary
+   `sshd` service unchanged. The client checks the listener's host key before
+   confirming installation. The device keeps its `client` role and grants.
+4. To receive connections while retaining outbound access, change the role
+   to `both` and grant the intended clients access. From an authorized peer,
+   substitute the registered device name and run
+
+```sh
+python baogate.py doctor workstation
+python baogate.py go workstation whoami.exe
+```
+
+For a Windows target, `doctor` checks the Windows login name and SID over SSH.
+`go workstation` opens the default SSH shell. For one command, use a native
+`.exe` or a PowerShell cmdlet with positional arguments. Shell pipelines,
+redirection and script files are unsupported as direct commands. The encoded
+PowerShell command must fit within 8,000 characters.
+
+To withdraw access, remove the grants or revoke the device. For immediate
+local shutdown, stop and disable `BaoGateSSH` and end existing sessions.
+Dashboard revocation leaves the service and firewall rule in place. The
+`remove-target` command applies only to Linux. See [incident response](../SECURITY.md#incident-response).
 
 ## Enroll an existing Linux SSH login
 

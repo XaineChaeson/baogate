@@ -1,6 +1,6 @@
 # BaoGate
 
-Approve a device once, choose the Linux hosts it can reach, then use short-lived SSH certificates issued by OpenBao. BaoGate runs on a private network. The dashboard is in Simplified Chinese.
+Approve a device, choose the Linux or Windows hosts it can reach, then use short-lived SSH certificates issued by OpenBao. BaoGate runs on a private network. The dashboard is in Simplified Chinese.
 
 管理员可以通过现有 OpenBao 账号登录设备后台。核对新设备指纹，选择允许访问的主机，批准一次即可。此后每次 SSH 连接会自动申请一张有效期约五分钟的证书。管理后台登录和设备访问权限各自独立。
 
@@ -37,11 +37,13 @@ python3 client/baogate.py doctor build-host
 python3 client/baogate.py go build-host uname -a
 ```
 
-The address tells the Linux installer to register both a device identity and an SSH host in one request. The initial mode defaults to receive only. Include `--mode both` or `--mode client` with the address to start in another mode. The device identity stays with the user running the installer, normally root. A client without an address registers only its initiating identity. Windows currently supports initiating connections only.
+The address tells the Linux installer to register both a device identity and an SSH host in one request. The initial mode defaults to receive only. Include `--mode both` or `--mode client` with the address to start in another mode. The device identity stays with the user running the installer, normally root. A client without an address registers only its initiating identity.
+
+An approved Windows client can [add a Windows SSH listener](client/README.md#add-a-windows-ssh-listener) for its current local or Active Directory account. The account needs local administrator rights. The separate certificate-only service requires a stable private IPv4 address, a source allowlist, dashboard approval and local UAC consent. Installation preserves the client role and current grants. To accept connections, enable both directions and grant specific clients access.
 
 A grant is directional. Approving a target does not confer any outbound permissions. Revocation stops new issuance through this gateway. Existing certificates and open sessions need separate handling.
 
-## Multiple logins on one machine
+## Multiple logins on one Linux machine
 
 Enroll a target once. A device grant covers its default login. In the dashboard, open the device and choose **登录账号 → 添加账号** to add an existing system user. Each additional login starts with no grants and has its own certificate principal.
 

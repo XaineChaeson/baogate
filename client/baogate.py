@@ -39,6 +39,8 @@ def check(value, message):
 
 NAME = r"[a-z][a-z0-9-]{0,39}"
 LOGIN = r"[A-Za-z_][A-Za-z0-9_-]{0,31}"
+WINDOWS_LOGIN = r"(?:(?!azuread\\)[a-z0-9][a-z0-9-]{0,14}(?<!-)\\)?[a-z_][a-z0-9_.-]{0,19}(?<!\.)"
+WINDOWS_SID = r"S-1-5-21(?:-(?:0|[1-9][0-9]{0,9})){3}-[1-9][0-9]{0,9}"
 ID = r"[a-f0-9]{32}"
 USER = "baogate"
 HOME = Path("/var/lib/baogate/target")
@@ -734,6 +736,22 @@ def resume(config, path, wait, submit=False, *, with_role=False):
         time.sleep(min(5, max(0, deadline - time.monotonic())))
 
 
+def windows_target(row):
+    """Only the single SAM login bound to the enrolled Windows SID is valid."""
+    platform_name = row.get("platform", "Linux")
+    if platform_name == "Linux":
+        check("windows_sid" not in row, "Windows SID without Windows target")
+        return False
+    check(platform_name == "Windows", "Invalid target platform")
+    sid = row.get("windows_sid")
+    check(isinstance(sid, str) and re.fullmatch(WINDOWS_SID, sid)
+          and all(int(n) <= 0xffffffff for n in sid.split("-")[-4:]), "Invalid Windows user SID")
+    check(isinstance(row.get("user"), str) and re.fullmatch(WINDOWS_LOGIN, row["user"])
+          and "account" not in row and row.get("accounts", []) == []
+          and row.get("principal") == "baogate-" + row["id"], "Invalid Windows account binding")
+    return True
+
+
 def targets(config):
     rows = request(config, {"op": "list"})["targets"]
     check(isinstance(rows, list), "Invalid directory")
@@ -742,6 +760,7 @@ def targets(config):
         ident, name = row["id"], row["name"]
         check(re.fullmatch(ID, ident) and re.fullmatch(NAME, name) and "account" not in row,
               "Unsafe target identity")
+        login_pattern = WINDOWS_LOGIN if windows_target(row) else LOGIN
         host = check_key(row["host_key"])
         addr = endpoint(row["address"], row["port"])
         check(ident not in ids and host not in keys
@@ -756,11 +775,12 @@ def targets(config):
             check(row["principal"] is None and row["ca"] is None and extra, "No authorized account")
         for account in ([row] if row["user"] is not None else []) + extra:
             user, principal, ca = (account[k] for k in ("user", "principal", "ca"))
-            check(isinstance(user, str) and re.fullmatch(LOGIN, user) and user not in users,
+            check(isinstance(user, str) and re.fullmatch(login_pattern, user) and user not in users,
                   "Invalid or duplicate account")
             check(isinstance(principal, str) and principal not in principals and
                   isinstance(ca, str) and check_key(ca) != host, "Invalid account binding")
             if account is not row:
+                check("windows_sid" not in account and "platform" not in account, "Invalid account platform")
                 check(re.fullmatch(ID, account["id"]) and account["id"] not in ids, "Duplicate account ID")
                 ids.add(account["id"])
             if account is not row or user == USER or principal.startswith("baogate-"):
@@ -780,10 +800,11 @@ def targets(config):
 
 def select_account(rows, selector):
     user, sep, target = selector.rpartition("@")
-    check(not sep or re.fullmatch(LOGIN, user), "Invalid SSH account")
     for row in rows:
         if target.casefold() not in [n.casefold() for n in [row["name"]] + row.get("aliases", [])]:
             continue
+        login_pattern = WINDOWS_LOGIN if windows_target(row) else LOGIN
+        check(not sep or re.fullmatch(login_pattern, user), "Invalid SSH account")
         if not sep or user == row["user"]:
             check(row["user"] is not None, "No default account granted. Specify user@target")
             return row
@@ -810,7 +831,64 @@ def verify_cert(row, pubkey, line):
           "Certificate principal, key, CA, lifetime or extensions mismatch")
 
 
+_WINDOWS_DOCTOR = r"""
+$ErrorActionPreference = 'Stop'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$parts = $identity.Name.Split('\')
+if ($parts.Count -ne 2 -or $identity.Name -cmatch '[^\x00-\x7f]') { exit 1 }
+$login = if ($parts[0] -ieq [Environment]::MachineName) { $parts[1] } else { $identity.Name }
+[Console]::WriteLine($login.ToLowerInvariant())
+[Console]::WriteLine($identity.User.Value)
+"""
+
+
+def encoded_powershell(script):
+    # Only this fixed prefix and Base64 pass through the default SSH shell.
+    script = "$ProgressPreference='SilentlyContinue'\n" + script
+    text = "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + b64(script.encode("utf-16le"))
+    check(len(text) <= 8000, "Command too long for Windows SSH shell")
+    return text
+
+
+def windows_command(command):
+    """Keep argv independent of cmd.exe and PowerShell's native argument rewriting."""
+    check(command and command[0] and all("\0" not in arg for arg in command), "Invalid Windows command")
+
+    def literal(value):
+        return "'" + b64(value.encode("utf-8")) + "'"
+
+    # Windows PowerShell 5 strips some quotes and empty arguments when invoking
+    # native programs. Supply the CRT command line directly, without a shell.
+    # Only Base64 literals are substituted; never interpolate command text.
+    return encoded_powershell(r"""
+$ErrorActionPreference = 'Stop'
+function Decode([string]$s) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
+$name = [Management.Automation.WildcardPattern]::Escape((Decode %s))
+$c = Get-Command -Name $name -ErrorAction Stop | Select-Object -First 1
+if ($c.CommandType -eq 'Alias') { $c = $c.ResolvedCommand }
+if ($c.CommandType -eq 'Cmdlet') {
+    $a = @(foreach ($s in @(%s)) { Decode $s })
+    & $c @a
+    exit 0
+}
+if ($c.CommandType -ne 'Application' -or [IO.Path]::GetExtension($c.Path) -ine '.exe') {
+    throw 'Use a native .exe or a PowerShell cmdlet'
+}
+$info = [Diagnostics.ProcessStartInfo]::new()
+$info.UseShellExecute = $false
+$info.FileName = $c.Path
+$info.Arguments = Decode %s
+$p = [Diagnostics.Process]::Start($info)
+$p.WaitForExit()
+exit $p.ExitCode
+""" % (literal(command[0]), ",".join(map(literal, command[1:])), literal(subprocess.list2cmdline(command[1:]))))
+
+
 def connect(config, row, doctor, command):
+    on_windows = windows_target(row)
+    remote = []
+    if command and not doctor:
+        remote = [windows_command(command) if on_windows else shlex.join(command)]
     verify_ca(row["ca"], config)
     private = ed25519.Ed25519PrivateKey.generate()
     pubkey = public(private.public_key())
@@ -838,6 +916,13 @@ def connect(config, row, doctor, command):
                    "ForwardAgent=no", "ClearAllForwardings=yes", "UpdateHostKeys=no", "ConnectTimeout=10"]
         cmd = [ssh_executable(), "-F", "none"] + [arg for opt in options for arg in ("-o", opt)]
         cmd.extend(["-p", str(row["port"]), "-i", str(key), "-l", row["user"], row["address"]])
+        if doctor and on_windows:
+            result = subprocess.run(cmd + [encoded_powershell(_WINDOWS_DOCTOR)], timeout=25,
+                                    capture_output=True, text=True, encoding="ascii")
+            check(result.returncode == 0 and result.stdout.splitlines() == [row["user"], row["windows_sid"]],
+                  "Windows SSH login or SID mismatch")
+            print("Verified", row["name"], row["user"], row["windows_sid"], fingerprint(row["host_key"]))
+            return 0
         if doctor:
             strict = row["user"] == USER or not row["principal"].startswith("baogate-")
             probe = "id -un && id -u" + (" && id -Gn" if strict else "")
@@ -850,7 +935,158 @@ def connect(config, row, doctor, command):
                   (not strict or (uid >= 1000 and lines[2] == row["user"])), "SSH UID or group check failed")
             print("Verified", row["name"], row["user"], fingerprint(row["host_key"]))
             return 0
-        return subprocess.call(cmd + ([shlex.join(command)] if command else []))
+        return subprocess.call(cmd + remote)
+
+
+def private_network(value):
+    net = ipaddress.ip_network(value)
+    check(net.version == 4 and any(net.subnet_of(ipaddress.ip_network(block))
+          for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")),
+          "Use a specific private IPv4 network or host")
+    return str(net)
+
+
+def windows_install_plan(config, host, trust, sources):
+    # Trust is derived from the local identity and the verified server response.
+    # Never pass a private device credential to an installer or a service.
+    verify_ca(trust["ca"], config)
+    check(re.fullmatch(ID, config["id"]) and host["host_key"] != config["key"]
+          and trust["user"] == host["user"] and trust["ca"] not in (host["host_key"], config["key"])
+          and trust["principal"] == "baogate-" + config["id"], "Unexpected Windows SSH trust")
+    windows_target(dict(host, id=config["id"], platform="Windows", principal=trust["principal"]))
+    check(isinstance(sources, list) and 1 <= len(sources) <= 16 and all(isinstance(s, str) for s in sources)
+          and type(host["port"]) is int and 1024 <= host["port"] <= 65535, "Invalid Windows listener scope")
+    address = str(ipaddress.IPv4Address(host["address"]))
+    private_network(address)
+    return dict(user=host["user"], sid=host["windows_sid"], port=host["port"], address=address,
+                sources=sorted({private_network(s) for s in sources}), principal=trust["principal"],
+                ca=trust["ca"], host_key=check_key(host["host_key"]))
+
+
+def windows_info(address):
+    script = r"""
+$ErrorActionPreference='Stop'
+$me=[Security.Principal.WindowsIdentity]::GetCurrent()
+$parts=$me.Name.Split('\')
+if ($parts.Count -ne 2 -or $me.Name -cmatch '[^\x00-\x7f]') {exit 1}
+if ($parts[0] -ieq [Environment]::MachineName) {
+    $account=Get-LocalUser -SID $me.User
+    if (!$account.Enabled -or $account.Name -ine $parts[1]) {exit 1}
+    $login=$account.Name
+} else {
+    if (!(Get-CimInstance Win32_ComputerSystem).PartOfDomain) {exit 1}
+    $login=$me.User.Translate([Security.Principal.NTAccount])
+    if ($login.Value -ine $me.Name -or $login.Translate([Security.Principal.SecurityIdentifier]).Value -cne $me.User.Value) {exit 1}
+    $login=$login.Value
+}
+$ip=[Console]::In.ReadToEnd().Trim()
+$endpoint=Get-NetIPAddress -AddressFamily IPv4 -IPAddress $ip -ErrorAction Stop
+if ($endpoint.AddressState -notcontains 'Preferred') {exit 2}
+@{user=$login.ToLowerInvariant();windows_sid=$me.User.Value;service=[bool](Get-Service -Name BaoGateSSH -ErrorAction SilentlyContinue)} | ConvertTo-Json -Compress
+"""
+    exe = system_directory() / "WindowsPowerShell/v1.0/powershell.exe"
+    proc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", script],
+                          capture_output=True, input=address.encode("ascii"), timeout=30)
+    check(proc.returncode == 0, "Use the enrolled local or AD Windows account and an assigned private IPv4 address")
+    data = json.loads(proc.stdout)
+    check(re.fullmatch(WINDOWS_SID, data["windows_sid"]) and re.fullmatch(WINDOWS_LOGIN, data["user"]),
+          "Unsupported Windows account or SID")
+    return data
+
+
+def start_windows_service(plan):
+    installer = Path(__file__).resolve().with_name("windows-host.ps1")
+    check(installer.is_file() and not installer.is_symlink(), "Install the matching windows-host.ps1 next to the client")
+    script = installer.read_text(encoding="utf-8")
+    blob = b64(json.dumps(plan, separators=(",", ":")).encode("ascii"))
+    # Use system PowerShell and Windows' normal UAC consent prompt. Only the
+    # installer and public parameters are elevated, never Python or the client.
+    encoded = b64(("& {\n" + script + "\n} -Registration '" + blob + "'\n").encode("utf-16-le"))
+    check(len(encoded) < 31000, "Installer too large for Windows")
+    exe = system_directory() / "WindowsPowerShell/v1.0/powershell.exe"
+    runner = r"""
+$ErrorActionPreference='Stop'
+$payload=[Console]::In.ReadToEnd()
+if ($payload -notmatch '^[a-zA-Z0-9+/]+=*$') {exit 10}
+try {
+  $p=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$payload) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+  exit $p.ExitCode
+} catch {exit 11}
+"""
+    result = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", runner],
+                            input=encoded.encode("ascii"), capture_output=True, timeout=275)
+    check(result.returncode == 0, "Windows host installation failed at stage %d. Check admin consent, OpenSSH and port. No activation sent." % result.returncode)
+
+
+def windows_host(args, config, path):
+    check(os.name == "nt" and config["join"]["platform"] == "Windows"
+          and config["join"]["mode"] == "client" and re.fullmatch(ID, config["id"]),
+          "Use an approved Windows client with the original local user")
+    check(0 <= args.wait <= 86400 and 1024 <= args.port <= 65535, "Invalid wait or port")
+    address = str(ipaddress.IPv4Address(args.address))
+    private_network(address)
+    sources = sorted({private_network(s) for s in args.allow_from})
+    check(1 <= len(sources) <= 16, "Specify the approved private source networks")
+    reply = request(config, {"op": "status"})
+    validate_status(config, reply)
+    check(reply["status"] == "active" and reply.get("role") != "off", "An active, approved device is required")
+    info = windows_info(address)
+    ssh = system_directory() / "OpenSSH"
+    check(all((ssh / name).is_file() for name in ("sshd.exe", "ssh-keygen.exe", "ssh-keyscan.exe")),
+          "Install Windows OpenSSH Server and Client first. Leave the normal sshd service unchanged.")
+    staged = path.parent / "windows_host_ed25519"
+    pubfile = staged.with_suffix(".pub")
+    if not os.path.lexists(pubfile):
+        check(not info["service"] and not os.path.lexists(staged), "Existing Windows host key or service requires review")
+        proc = subprocess.run([ssh / "ssh-keygen.exe", "-q", "-t", "ed25519", "-N", "", "-C", "BaoGateSSH",
+                               "-f", staged], capture_output=True, timeout=25, stdin=subprocess.DEVNULL)
+        check(proc.returncode == 0, "Cannot generate a dedicated local SSH host key")
+    private_check(pubfile)
+    public_key = check_key(" ".join(pubfile.read_text(encoding="ascii").split()[:2]))
+    check(public_key != config["key"], "Device identity and host key must differ")
+    host = dict(address=address, port=args.port, user=info["user"], windows_sid=info["windows_sid"], host_key=public_key)
+    print(config["join"]["name"], fingerprint(config["key"]), flush=True)
+    print("Windows SSH", host["user"], fingerprint(public_key), flush=True)
+    deadline = time.monotonic() + args.wait
+    answer = request(config, dict(host, op="host_request"))
+    if answer["status"] == "pending":
+        print("Verify both fingerprints on the dashboard. Re-run windows-host after approval.", flush=True)
+        while time.monotonic() < deadline:
+            time.sleep(min(5, max(0, deadline-time.monotonic())))
+            # Poll status without resubmitting an application rejected by the owner.
+            state = request(config, {"op": "host_status"})
+            if state["status"] == "pending":
+                continue
+            check(state["status"] == "installing", "No approved host request")
+            answer = request(config, dict(host, op="host_request"))
+            break
+        if answer["status"] == "pending":
+            return 2
+    check(answer["status"] in ("installing", "active"), "Missing host approval")
+    plan = windows_install_plan(config, host, answer["trust"], sources)
+    manifest = path.parent / "windows-host.json"
+    if os.path.lexists(manifest):
+        private_check(manifest)
+        check(json.loads(manifest.read_bytes()) == plan, "Local listener parameters changed")
+    else:
+        check(not info["service"] and answer["status"] == "installing", "Cannot adopt an existing SSH service")
+        save(manifest, plan, initial=True)
+    if not info["service"]:
+        check(answer["status"] == "installing", "Previously installed Windows SSH service is missing")
+        private_check(staged)
+        start_windows_service(plan)
+    proc = subprocess.run([ssh / "ssh-keyscan.exe", "-4", "-T", "6", "-p", str(args.port),
+                           "-t", "ed25519", address], capture_output=True, timeout=18, stdin=subprocess.DEVNULL)
+    check(proc.returncode == 0 and any(" ".join(line.split()[1:3]) == public_key
+          for line in proc.stdout.decode("ascii").splitlines()), "Listener host key not verified. No activation sent.")
+    if answer["status"] == "installing":
+        result = request(config, dict(host, op="host_installed"))
+        check(result["status"] == "active", "Windows installation was not confirmed")
+    if os.path.lexists(staged):
+        private_check(staged)
+        staged.unlink()
+    print("Windows SSH registered. Current mode and grants preserved.")
+    return 0
 
 
 def main(argv=None):
@@ -872,6 +1108,11 @@ def main(argv=None):
     sub.add_parser("status")
     sub.add_parser("list")
     sub.add_parser("remove-target")
+    receiver = sub.add_parser("windows-host", help="Register SSH on an already approved Windows client")
+    receiver.add_argument("--address", required=True, help="Local private IPv4 address reachable by peers")
+    receiver.add_argument("--port", type=int, default=22222)
+    receiver.add_argument("--allow-from", required=True, action="append", help="Private IPv4 source CIDR, repeat as needed")
+    receiver.add_argument("--wait", type=int, default=300, metavar="SECONDS")
     sub.add_parser("doctor").add_argument("target")
     go = sub.add_parser("go")
     go.add_argument("target")
@@ -945,6 +1186,8 @@ def main(argv=None):
         if not pinned:
             config["ca_pins"] = sorted(trusted)
     check(not config.get("removed"), "Local target removed. Revoke the device on the server.")
+    if args.action == "windows-host":
+        return windows_host(args, config, path)
     if joining or args.action == "status":
         print(config["join"]["name"], config["backend"], fingerprint(config["key"]), flush=True)
         host_key = config["join"].get("host_key") or config["join"].get("attach_host_key")

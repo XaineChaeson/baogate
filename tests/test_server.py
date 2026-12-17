@@ -399,5 +399,260 @@ class BrokerTest(unittest.TestCase):
             self.assertIn("active", self.run_cli("stale", "status"))
 
 
+class WindowsEnrollment(unittest.TestCase):
+    """Only synthetic signatures and Flask requests. Never inspect a Windows account or host."""
+    def setUp(self):
+        login = patch.dict(os.environ, BAOGATE_LOGIN="passkey")
+        login.start()
+        self.addCleanup(login.stop)
+        self.h = BrokerTest()
+        self.addCleanup(self.h.doCleanups)
+        with patch.object(sys, "path", [str(ROOT), *sys.path]):
+            self.h.setUp()
+        self.h.bootstrap()
+        self.host = dict(address="192.0.2.61", port=22, user="operator",
+                         windows_sid="S-1-5-21-111-222-333-1001", host_key=cli.public(ed().public_key()))
+
+    def client(self, name="desktop", *, platform="Windows", approve=True, targets=()):
+        join = dict(op="join", name=name, mode="client", platform=platform)
+        config = dict(server=ORIGIN, join=join, **cli.identity())
+        config["id"] = cli.request(config, join)["id"]
+        if approve:
+            self.h.api(f"devices/{config['id']}/approve", dict(targets=list(targets)))
+        return config
+
+    def row(self, config):
+        return next(r for r in self.h.get("overview")["devices"] if r["id"] == config["id"])
+
+    def plan(self, config, action="approve"):
+        return dict(revision=self.h.get("overview")["revision"], target=config["id"], action=action)
+
+    def send(self, config, op="host_request", **changes):
+        return cli.request(config, dict(self.host, op=op, **changes))
+
+    def denied(self, config, body, errors="400|403|409"):
+        with self.assertRaisesRegex(cli.Error, f"HTTP ({errors})$"):
+            cli.request(config, body)
+
+    def role(self, config, mode, *, denied=False):
+        body = dict(revision=self.h.get("overview")["revision"], ids=[config["id"]], action="role", mode=mode)
+        preview = self.h.api("batch", dict(body, preview=True), 409 if denied else 200)
+        if not denied:
+            self.h.api("batch", dict(body, confirmation=preview["confirmation"]))
+
+    def test_windows_approval_installs_trust_without_changing_roles_or_grants(self):
+        target = self.h.enroll("builder", target=True)
+        self.h.api(f"devices/{target['id']}/approve")
+        cli.request(target, {"op": "installed"})
+        peer = self.client("peer", platform="Linux")
+        config = self.client(targets=[target["id"]])
+        ident = config["id"]
+        original = cli.request(config, {"op": "list"})
+        self.assertEqual([d["id"] for d in original["targets"]], [target["id"]])
+        self.assertIsNone(self.row(config)["host_request"])
+        pending = self.send(config)
+        self.assertEqual(pending["status"], "pending")
+        self.assertNotIn("trust", pending)
+        self.assertEqual(self.send(config), pending)
+        details = {k: v for k, v in self.host.items() if k != "host_key"}
+        details["host_fingerprint"] = cli.fingerprint(self.host["host_key"])
+        self.assertEqual(self.row(config)["host_request"], dict(details, status="pending"))
+        self.assertFalse(self.row(config)["can_receive"])
+        self.role(config, "both", denied=True)
+        self.denied(config, dict(self.host, op="host_installed"))
+        self.h.api("hosts", self.plan(config))
+        self.assertEqual(self.row(config)["host_request"], dict(details, status="installing"))
+        self.assertFalse(self.row(config)["can_receive"])
+        self.role(config, "both", denied=True)
+        install = self.send(config)
+        self.assertEqual(install["status"], "installing")
+        self.assertEqual(install["trust"], dict(principal="baogate-" + ident, user=self.host["user"],
+                                                ca=cli.public(self.h.ca.public_key())))
+        self.assertEqual(self.send(config), install)
+        self.assertEqual(cli.request(config, {"op": "list"}), original)
+        self.denied(config, {"op": "installed"})
+        self.denied(peer, dict(self.host, op="host_installed"))
+        self.assertEqual(self.send(config, "host_installed")["status"], "active")
+        self.assertEqual(self.send(config)["status"], "active")
+        row = self.row(config)
+        self.assertIsNone(row["host_request"])
+        self.assertTrue(row["can_receive"] and row["can_initiate"])
+        self.assertEqual((row["mode"], row["enrolled_mode"], row["ssh_user"]), ("client", "client", "operator"))
+        self.assertEqual(row["host_fingerprint"], details["host_fingerprint"])
+        self.assertEqual(cli.request(config, {"op": "list"}), original)
+        self.assertEqual(cli.request(config, config["join"])["id"], ident)
+        access = f"devices/{peer['id']}/access"
+        self.h.api(access, dict(previous=[], targets=[ident]), 409)
+        self.role(config, "both")
+        self.assertEqual(cli.request(peer, {"op": "list"})["targets"], [])
+        self.h.api(access, dict(previous=[], targets=[ident]))
+        listed, = cli.request(peer, {"op": "list"})["targets"]
+        self.assertEqual({k: listed[k] for k in self.host}, self.host)
+        self.assertEqual((listed["id"], listed["platform"], listed["accounts"]), (ident, "Windows", []))
+        self.assertEqual(listed["principal"], install["trust"]["principal"])
+        self.h.target = config
+        signed = cli.request(peer, dict(op="sign", target=ident, public_key=cli.public(ed().public_key())))
+        cert = fmt.load_ssh_public_identity(signed["certificate"].encode())
+        cert.verify_cert_signature()
+        self.assertEqual(cert.valid_principals, [("baogate-" + ident).encode()])
+        self.h.api("devices/" + ident + "/revoke")
+        self.denied(peer, dict(op="sign", target=ident, public_key=cli.public(ed().public_key())), "403")
+        self.h.issuer.sign.assert_called_once()
+
+    def test_host_approval_requires_current_admin_session_origin_csrf_and_revision(self):
+        config = self.client()
+        stale = self.plan(config)
+        self.send(config)
+        current = self.plan(config)
+        self.assertNotEqual(stale["revision"], current["revision"])
+        self.h.api("hosts", stale, 409)
+        missing = {k: v for k, v in current.items() if k != "revision"}
+        response = self.h.browser.post("/api/hosts", base_url=ORIGIN, json=missing,
+                                       headers={"Origin": ORIGIN, "X-CSRF-Token": self.h.csrf})
+        self.assertIn(response.status_code, (400, 409))
+        self.h.api("hosts", current, 403, csrf=False)
+        self.h.api("hosts", current, 403, origin="https://other.example.org")
+        reply = self.h.device.post("/api/hosts", base_url=ORIGIN, json=current,
+                                   headers={"Origin": ORIGIN, "X-CSRF-Token": self.h.csrf})
+        self.assertEqual(reply.status_code, 401)
+        self.assertEqual(self.row(config)["host_request"]["status"], "pending")
+        self.h.api("hosts", dict(current, action="reject"))
+        self.h.api("hosts", current, 409)
+        self.assertIsNone(self.row(config)["host_request"])
+        self.denied(config, dict(self.host, op="host_installed"))
+        self.assertFalse(self.row(config)["can_receive"])
+        self.assertEqual(cli.request(config, {"op": "status"})["role"], "client")
+
+    def test_revocation_during_installation_stops_completion(self):
+        config = self.client()
+        self.send(config)
+        approval = self.plan(config)
+        self.h.api("hosts", approval)
+        self.h.api("hosts", approval, 409)
+        self.assertEqual(self.send(config)["status"], "installing")
+        self.h.api(f"devices/{config['id']}/revoke")
+        self.denied(config, dict(self.host, op="host_installed"))
+        self.denied(config, dict(self.host, op="host_request"))
+        row = self.row(config)
+        self.assertEqual(row["status"], "revoked")
+        self.assertFalse(row["can_receive"])
+        self.assertIsNone(row["host_request"])
+
+    def test_pause_blocks_approval_and_install_until_client_role_resumes(self):
+        config = self.client()
+        self.send(config)
+        self.role(config, "off")
+        self.h.api("hosts", self.plan(config), 409)
+        self.denied(config, dict(self.host, op="host_request"), "403")
+        self.role(config, "resume")
+        self.h.api("hosts", self.plan(config))
+        trust = self.send(config)["trust"]
+        self.role(config, "off")
+        for op in ("host_request", "host_installed"):
+            self.denied(config, dict(self.host, op=op), "403")
+        self.assertFalse(self.row(config)["can_receive"])
+        self.role(config, "resume")
+        self.assertEqual(self.send(config)["trust"], trust)
+        self.assertEqual(self.send(config, "host_installed")["status"], "active")
+        self.assertEqual(self.row(config)["mode"], "client")
+
+    def test_installation_reserves_host_key_and_endpoint_across_platforms(self):
+        first, second, third = self.client("first"), self.client("second"), self.client("third")
+        self.send(first)
+        change = dict(windows_sid="S-1-5-21-444-555-666-1002", host_key=cli.public(ed().public_key()))
+        self.assertEqual(self.send(second, **change)["status"], "pending")
+        linux = dict(op="join", name="linux", mode="target", platform="Linux", user="operator",
+                     address=self.host["address"], port=self.host["port"], host_key=cli.public(ed().public_key()))
+        linux_config = dict(server=ORIGIN, join=linux, **cli.identity())
+        linux_id = cli.request(linux_config, linux)["id"]
+        self.h.api("hosts", self.plan(first))
+        self.h.api("hosts", self.plan(second), 409)
+        self.h.api(f"devices/{linux_id}/approve", status=409)
+        self.denied(third, dict(self.host, op="host_request", address="192.0.2.70"), "409")
+        self.denied(third, dict(self.host, op="host_request", host_key=cli.public(ed().public_key())), "409")
+        self.assertEqual(self.row(second)["host_request"]["status"], "pending")
+        self.assertIsNone(self.row(third)["host_request"])
+        self.h.api(f"devices/{first['id']}/revoke")
+        self.h.api("hosts", self.plan(second))
+        self.assertEqual(self.send(second, "host_installed", **change)["status"], "active")
+        self.denied(first, dict(self.host, op="host_installed"), "403")
+
+    def test_request_and_install_are_bound_to_the_same_five_fields(self):
+        config = self.client()
+        self.send(config)
+        changes = dict(address="192.0.2.62", port=2200, user="second",
+                       windows_sid="S-1-5-21-111-222-333-1002", host_key=cli.public(ed().public_key()))
+        for stage in ("pending", "installing", "active"):
+            if stage == "installing":
+                self.h.api("hosts", self.plan(config))
+            elif stage == "active":
+                self.send(config, "host_installed")
+            for field, value in changes.items():
+                with self.subTest(stage=stage, field=field):
+                    self.denied(config, {**self.host, "op": "host_request", field: value}, "400|409")
+                    if stage != "pending":
+                        self.denied(config, {**self.host, "op": "host_installed", field: value}, "400|409")
+            self.assertEqual(self.send(config)["status"], stage)
+            self.assertEqual(self.row(config)["can_receive"], stage == "active")
+
+    def test_only_approved_windows_clients_can_start_enrollment(self):
+        linux = self.client("linux", platform="Linux")
+        pending = self.client("pending", approve=False)
+        revoked = self.client("revoked")
+        self.h.api(f"devices/{revoked['id']}/revoke")
+        for config in (linux, pending, revoked):
+            self.denied(config, dict(self.host, op="host_request"))
+            self.assertIsNone(self.row(config)["host_request"])
+        for mode in ("client", "target", "both"):
+            for with_sid in (False, True):
+                body = dict(self.host, op="join", name="direct", platform="Windows", mode=mode)
+                if not with_sid:
+                    del body["windows_sid"]
+                self.denied(dict(server=ORIGIN, join=body, **cli.identity()), body, "400|403")
+
+    def test_domain_binding_is_a_single_exact_login(self):
+        config = self.client()
+        self.host["user"] = r"lab\operator"
+        self.assertEqual(self.send(config)["status"], "pending")
+        self.h.api("hosts", self.plan(config))
+        for other in ("operator", r"other\operator"):
+            self.denied(config, dict(self.host, op="host_installed", user=other), "409")
+        self.assertEqual(self.send(config, "host_installed")["status"], "active")
+        self.assertEqual(self.row(config)["ssh_user"], self.host["user"])
+        self.assertEqual(self.row(config)["mode"], "client")
+
+    def test_invalid_windows_identity_and_incomplete_requests_are_rejected(self):
+        config = self.client()
+        for field in self.host:
+            body = {k: v for k, v in self.host.items() if k != field}
+            self.denied(config, dict(body, op="host_request"), "400")
+        for field, value in (("windows_sid", "S-1-5-18"), ("windows_sid", "S-1-5-21-111-222-333"),
+                             ("windows_sid", "S-1-5-21-111-222-333-1001\n"), ("windows_sid", None),
+                             ("user", "Operator"), ("user", r"domain\*\operator"), ("user", "bad user"),
+                             ("user", r"azuread\operator"), ("user", r"\operator"), ("user", r"domain\*"),
+                             ("user", "ops@site"), ("user", ""), ("address", "127.0.0.1"),
+                             ("port", 0), ("host_key", config["key"]), ("host_key", cli.public(self.h.ca.public_key()))):
+            with self.subTest(field=field):
+                self.denied(config, {**self.host, "op": "host_request", field: value}, "400|409")
+        self.assertIsNone(self.row(config)["host_request"])
+
+    def test_installed_windows_host_rejects_extra_accounts_and_duplicate_bindings(self):
+        first, second = self.client("first"), self.client("second")
+        self.send(first)
+        self.h.api("hosts", self.plan(first))
+        self.send(first, "host_installed")
+        self.role(first, "both")
+        body = dict(self.plan(first, "register"), user="other")
+        reply = self.h.browser.post("/api/accounts", base_url=ORIGIN, json=body,
+                                    headers={"Origin": ORIGIN, "X-CSRF-Token": self.h.csrf})
+        self.assertIn(reply.status_code, (400, 403, 409))
+        self.assertEqual(self.row(first)["accounts"], [])
+        for changes in (dict(address="192.0.2.71"), dict(host_key=cli.public(ed().public_key()))):
+            body = dict(self.host, op="host_request", windows_sid="S-1-5-21-444-555-666-1002", **changes)
+            self.denied(second, body, "400|409")
+        self.assertFalse(self.row(second)["can_receive"])
+        self.assertIsNone(self.row(second)["host_request"])
+
+
 if __name__ == "__main__":
     unittest.main()

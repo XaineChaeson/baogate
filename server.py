@@ -382,6 +382,94 @@ def flag(key, default=None):
 def enrolled_mode(d):
     return flag("enrolled:"+d["id"], d["mode"])
 
+WINDOWS_USER=r"(?:(?!azuread\\)[a-z0-9][a-z0-9-]{0,14}(?<!-)\\)?[a-z_][a-z0-9_.-]{0,19}(?<!\.)"
+WINDOWS_SID=r"S-1-5-21(?:-(?:0|[1-9][0-9]{0,9})){3}-[1-9][0-9]{0,9}"
+
+def windows_binding(d):
+    return flag("windows:"+d["id"]) if d["platform"]=="Windows" else None
+
+def host_offer(ident):
+    raw=flag("host:"+ident)
+    return json.loads(raw) if raw else None
+
+def host_available(host, ident):
+    # Also reserve endpoints already approved but still waiting for installation.
+    require(not one("""SELECT 1 FROM devices WHERE id<>? AND status IN ('active','installing')
+                    AND (host_key=? OR (address=? AND port=?))""",
+                    ident,host["host_key"],host["address"],host["port"]),"主机或端点已登记",409)
+    for key,raw in db().execute("SELECT key,value FROM flags WHERE key LIKE 'host:%'"):
+        other=json.loads(raw)
+        if key!="host:"+ident and other["status"]=="installing":
+            require(other["host_key"]!=host["host_key"] and
+                    (other["address"],other["port"])!=(host["address"],host["port"]),"主机或端点已获批",409)
+
+def receive_windows(d,b):
+    ident=d["id"]
+    require(d["status"]=="active" and d["platform"]=="Windows" and not d["imported"]
+            and enrolled_mode(d)=="client" and d["mode"]!="off","此设备不能补登记 Windows 主机",403)
+    require(set(b)=={"op","host_key","windows_sid","user","port","address"})
+    h={k:v for k,v in b.items() if k!="op"}
+    address(h["address"],h["port"])
+    parse_key(h["host_key"],True)
+    require(isinstance(h["user"],str) and re.fullmatch(WINDOWS_USER,h["user"]))
+    sid=h["windows_sid"]
+    require(isinstance(sid,str) and re.fullmatch(WINDOWS_SID,sid)
+            and all(int(v)<=4294967295 for v in sid.split("-")[-4:]))
+    ca=ca_key()
+    require(h["host_key"]!=ca and not one("SELECT 1 FROM devices WHERE fingerprint=?",fp(h["host_key"])),
+            "设备密钥、SSH 主机密钥与签发 CA 必须独立")
+    principal="baogate-"+ident
+    if d["host_key"]:
+        require(windows_binding(d)==sid and d["principal"]==principal and d["ca"]==ca
+                and all(d[k]==v for k,v in h.items() if k!="windows_sid"),"已登记的主机信息不匹配",409)
+        return jsonify(status="active",trust=dict(ca=ca,user=h["user"],principal=principal))
+    require(d["mode"]=="client","请先恢复仅发起模式",409)
+    current=host_offer(ident)
+    if current:
+        require(all(current[k]==v for k,v in h.items()),"申请与待安装的主机不匹配",409)
+    host_available(h,ident)
+    if b["op"]=="host_installed":
+        require(current and current["status"]=="installing" and current["ca"]==ca,"未批准此主机安装",409)
+        db().execute("""UPDATE devices SET address=?,port=?,user=?,host_key=?,principal=?,ca=? WHERE id=?""",
+                     (h["address"],h["port"],h["user"],h["host_key"],principal,ca,ident))
+        db().execute("INSERT INTO flags VALUES(?,?)",("windows:"+ident,sid))
+        db().execute("DELETE FROM flags WHERE key=?",("host:"+ident,))
+        audit("host_installed",h["user"]+"@"+d["name"])
+        return jsonify(status="active")
+    if not current:
+        db().execute("INSERT INTO flags VALUES(?,?)",("host:"+ident,json.dumps(dict(h,status="pending"))))
+        audit("host_request",h["user"]+"@"+d["name"])
+    elif current["status"]=="installing":
+        require(current["ca"]==ca,"签发 CA 已改变",409)
+        return jsonify(status="installing",trust=dict(ca=ca,user=h["user"],principal=principal))
+    return jsonify(status="pending")
+
+@app.post("/api/hosts")
+def host_approval():
+    with db():
+        db().execute("BEGIN IMMEDIATE")
+        require_admin()
+        body=g.body
+        require(set(body)=={"revision","target","action"} and body["action"] in ("approve","reject"))
+        records,_,revision=directory_snapshot()
+        require(body["revision"]==revision,"目录已改变，请重新核对",409)
+        ident=body["target"]
+        require(isinstance(ident,str) and ident in records,"设备不存在",409)
+        d=records[ident]
+        h=host_offer(ident)
+        require(h and h["status"]=="pending" and d["platform"]=="Windows" and d["status"]=="active"
+                and not d["host_key"],"此申请已变更",409)
+        if body["action"]=="approve":
+            require(d["mode"]=="client","设备已暂停",409)
+            host_available(h,ident)
+            h.update(status="installing",ca=ca_key())
+            require(h["ca"]!=h["host_key"])
+            db().execute("UPDATE flags SET value=? WHERE key=?",(json.dumps(h),"host:"+ident))
+        else:
+            db().execute("DELETE FROM flags WHERE key=?",("host:"+ident,))
+        audit("host_"+body["action"],h["user"]+"@"+d["name"])
+    return jsonify(ok=True)
+
 
 def directory_snapshot():
     """Read authorization state in one transaction. Heartbeats must not stale a preview."""
@@ -395,7 +483,13 @@ def directory_snapshot():
         d["attach_to"]=links.get("attach:"+ident)
         d["resume_mode"]=links.get("resume:"+ident) if d["mode"]=="off" else None
         d["can_initiate"]=bool(d["fingerprint"])
-        d["can_receive"]=bool(d["host_key"])
+        d["windows_sid"]=windows_binding(d)
+        d["can_receive"]=bool(d["host_key"] and (d["platform"]!="Windows" or d["windows_sid"]))
+        offer=host_offer(ident) if d["platform"]=="Windows" else None
+        d["host_request"]=None
+        if offer:
+            d["host_request"]={k:offer[k] for k in ("status","windows_sid","address","port","user")}
+            d["host_request"]["host_fingerprint"]=fp(offer["host_key"])
         d["accounts"]=[]
         rows[ident]=d
     grants_by_account={}
@@ -423,7 +517,7 @@ def overview():
         public_ca=None
         for ident,d in devices.items():
             fields=("id name platform mode status created last_seen address port fingerprint "
-                    "enrolled_mode can_initiate can_receive attach_to resume_mode").split()
+                    "enrolled_mode can_initiate can_receive attach_to resume_mode host_request windows_sid").split()
             host=devices.get(d["attach_to"],d)
             if d["accounts"] and public_ca is None:
                 public_ca=ca_key()
@@ -460,6 +554,7 @@ def accounts():
         d=records[target]
         require(d["status"]=="active" and d["mode"] in TARGET|{"off"} and d["can_receive"],
                 "设备未启用接收连接",409)
+        require(d["platform"]!="Windows","Windows 接收端仅授权已核验的 Windows 账号",409)
         action=body.get("action")
         fields={"register":{"user"},"access":{"account","clients"},"remove":{"account"}}
         require(type(action) is str and action in fields and
@@ -623,6 +718,7 @@ def batch_plan(body,devices,grants):
             else:
                 candidates.append(d)
                 if d["host_key"]:
+                    host_available(d,ident)
                     ca=ca or ca_key()
                     require(ca!=d["host_key"],"目标不能使用 CA 作为主机密钥")
                     updates[ident]={"status":"installing","ca":ca}
@@ -668,6 +764,7 @@ def commit_plan(action,devices,plan):
             else:
                 db().execute("DELETE FROM flags WHERE key=?",("resume:"+ident,))
         if fields.get("status")=="revoked":
+            db().execute("DELETE FROM flags WHERE key=?",("host:"+ident,))
             db().execute("DELETE FROM flags WHERE key=?",("resume:"+ident,))
         for column,value in fields.items():
             require(column in ("status","mode","ca","fingerprint"))
@@ -778,6 +875,13 @@ def join(fingerprint,b,d):
     require(type(platform) is str and 0<len(platform)<=48 and platform.isprintable())
     ip,port,key=b.get("address"),b.get("port"),b.get("host_key")
     attach=b.get("attach_host_key")
+    if platform.casefold()=="windows":
+        require(platform=="Windows" and mode=="client" and set(b)=={"op","name","platform","mode"},
+                "Windows 请先登记发起身份，再申请接收能力")
+        if d and windows_binding(d):
+            require(d["name"]==name and d["platform"]==platform and enrolled_mode(d)==mode,
+                    "此身份已登记其他设备",409)
+            return
     host=None
     if attach is not None:
         require(mode=="client" and platform=="Linux","仅 Linux 设备可补登记")
@@ -838,6 +942,10 @@ def allowed(client):
         if not h["granted"] and not extra:
             continue
         row={k:h[k] for k in ("id","name","address","port","host_key","imported")}
+        if h["platform"]=="Windows":
+            sid=windows_binding(h)
+            require(sid and h["granted"] and not extra,"Windows 登录绑定不完整",409)
+            row.update(platform="Windows",windows_sid=sid)
         row.update({k:h[k] if h["granted"] else None for k in ("principal","user","ca")})
         row.update(aliases=json.loads(h["aliases"]),accounts=extra)
         result.append(row)
@@ -857,6 +965,12 @@ def device():
         require(d,"设备未登记",403)
         ident=d["id"]
         db().execute("UPDATE devices SET last_seen=? WHERE id=?",(now(),ident))
+        if op=="host_status":
+            require(d["platform"]=="Windows" and d["status"]=="active" and d["mode"]!="off","主机未启用",403)
+            h=host_offer(ident)
+            return jsonify(status=h["status"] if h else ("active" if windows_binding(d) else "absent"))
+        if op in ("host_request","host_installed"):
+            return receive_windows(d,b)
         if op=="installed":
             require(d["host_key"] and not d["imported"] and d["status"] in ("installing","active") and d["ca"]==ca_key(),
                     "尚未批准安装",403)
