@@ -43,6 +43,7 @@ if METHOD not in ("oidc", "passkey"):
 OIDC = (oidc_login.Login(json.loads((CONFIG / "oidc.json").read_text()), ORIGIN)
         if METHOD == "oidc" else None)
 NAME = r"[a-z][a-z0-9-]{0,39}"
+LOGIN = r"[A-Za-z_][A-Za-z0-9_-]{0,31}"
 CLIENT = {"client", "both"}
 TARGET = {"target", "both"}
 SCHEMA = """
@@ -56,6 +57,12 @@ CREATE TABLE IF NOT EXISTS devices(
  imported INTEGER DEFAULT 0, created INTEGER NOT NULL, last_seen INTEGER);
 CREATE TABLE IF NOT EXISTS grants(client TEXT REFERENCES devices(id), target TEXT REFERENCES devices(id),
  PRIMARY KEY(client,target),CHECK (client<>target));
+CREATE TABLE IF NOT EXISTS ssh_accounts(
+ id TEXT PRIMARY KEY, target TEXT NOT NULL REFERENCES devices(id),
+ user TEXT NOT NULL, created INTEGER NOT NULL, UNIQUE(target,user));
+CREATE TABLE IF NOT EXISTS account_grants(
+ client TEXT NOT NULL REFERENCES devices(id),
+ account TEXT NOT NULL REFERENCES ssh_accounts(id) ON DELETE CASCADE, PRIMARY KEY(client,account));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, at INTEGER, action TEXT, name TEXT);
 CREATE TABLE IF NOT EXISTS flags(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS limits(bucket TEXT PRIMARY KEY, hits INTEGER, until_ts INTEGER);
@@ -388,7 +395,14 @@ def directory_snapshot():
         d["attach_to"]=links.get("attach:"+ident)
         d["can_initiate"]=bool(d["fingerprint"])
         d["can_receive"]=bool(d["host_key"])
+        d["accounts"]=[]
         rows[ident]=d
+    grants_by_account={}
+    for client,account in db().execute("SELECT client,account FROM account_grants ORDER BY client"):
+        grants_by_account.setdefault(account,[]).append(client)
+    for account,target,user in db().execute("SELECT id,target,user FROM ssh_accounts ORDER BY user,id"):
+        if target in rows:
+            rows[target]["accounts"].append(dict(id=account,user=user,clients=grants_by_account.get(account,[])))
     grants=set(tuple(r) for r in db().execute("SELECT client,target FROM grants"))
     stable=[{k:v for k,v in d.items() if k!="last_seen"} for d in rows.values()]
     revision=digest(json.dumps([stable,sorted(grants)],sort_keys=True,separators=(",",":")))
@@ -405,11 +419,17 @@ def overview():
         for source,target in sorted(grants):
             targets.setdefault(source,[]).append(target)
         rows=[]
+        public_ca=None
         for ident,d in devices.items():
             fields=("id name platform mode status created last_seen address port fingerprint "
                     "enrolled_mode can_initiate can_receive attach_to").split()
             host=devices.get(d["attach_to"],d)
+            if d["accounts"] and public_ca is None:
+                public_ca=ca_key()
+            accounts=[dict(a,trust='restrict,pty,cert-authority,principals="baogate-'+a["id"]+'" '+public_ca)
+                      for a in d["accounts"]]
             rows.append({**{key:d[key] for key in fields},"imported":bool(d["imported"]),
+                         "accounts":accounts,
                          "ssh_user":host["user"] if host["host_key"] else None,
                          "host_fingerprint":fp(host["host_key"]) if host["host_key"] else None,
                          "targets":targets.get(ident,[])})
@@ -423,6 +443,59 @@ def selected_ids(values, limit=512):
             type(v) is str and re.fullmatch(r"[0-9a-f]{32}",v) for v in values),"设备选择无效")
     require(len(set(values))==len(values),"不能重复选择同一设备")
     return values
+
+
+@app.post("/api/accounts")
+def accounts():
+    """Manage one additional system login on a target. No default grants are copied."""
+    with db():
+        db().execute("BEGIN IMMEDIATE")
+        require_admin()
+        body=g.body
+        records,_,revision=directory_snapshot()
+        require(body.get("revision")==revision,"账号或授权已变更，请刷新后重试",409)
+        target=body.get("target")
+        require(isinstance(target,str) and target in records,"设备不存在",409)
+        d=records[target]
+        require(d["status"]=="active" and d["mode"] in TARGET and d["can_receive"],
+                "设备未启用接收连接",409)
+        action=body.get("action")
+        fields={"register":{"user"},"access":{"account","clients"},"remove":{"account"}}
+        require(type(action) is str and action in fields and
+                set(body)=={"action","target","revision"}|fields[action],"账号操作参数不匹配")
+        if action=="register":
+            user=body["user"]
+            require(isinstance(user,str) and re.fullmatch(LOGIN,user),"系统账号名无效")
+            require(len(d["accounts"])<64,"每台设备最多 64 个附加账号",409)
+            require(user!=d["user"] and all(a["user"]!=user for a in d["accounts"]),
+                    "该系统账号已登记",409)
+            require(d["host_key"]!=ca_key(),"主机密钥与 CA 必须分开")
+            ident=secrets.token_hex(16)
+            require(not one("SELECT id FROM devices WHERE id=? OR principal=?",ident,"baogate-"+ident),
+                    "请重新登记",409)
+            db().execute("INSERT INTO ssh_accounts VALUES(?,?,?,?)",(ident,target,user,now()))
+        else:
+            ident=body["account"]
+            account=next((a for a in d["accounts"] if a["id"]==ident),None)
+            require(account,"账号不属于该设备",409)
+            user=account["user"]
+            old=set(account["clients"])
+            if action=="remove":
+                new=set()
+                db().execute("DELETE FROM ssh_accounts WHERE id=? AND target=?",(ident,target))
+            else:
+                new=set(selected_ids(body["clients"]))
+                require(all(c in records and c!=target and records[c]["status"]=="active" and
+                            records[c]["mode"] in CLIENT and records[c]["can_initiate"] for c in new),
+                        "发起设备已变更或不支持连接",409)
+                db().executemany("DELETE FROM account_grants WHERE client=? AND account=?",
+                                 [(c,ident) for c in old-new])
+                db().executemany("INSERT INTO account_grants VALUES(?,?)",[(c,ident) for c in new-old])
+            for verb,who in (("added",new-old),("removed",old-new)):
+                for client in sorted(who):
+                    audit(verb,records[client]["name"]+" → "+user+"@"+d["name"])
+        audit("account_"+action,user+"@"+d["name"])
+    return jsonify(ok=True)
 
 
 def check_collisions(candidates):
@@ -542,11 +615,20 @@ def batch_plan(body,devices,grants):
                 after.update((c,ident) for c in clients)
         check_collisions(candidates)
     added,removed=sorted(after-before),sorted(before-after)
-    require(len(added)+len(removed)<=5000,"单次最多变更 5000 条访问关系，请分批操作")
+    account_removed=[]
+    if action in ("role","revoke"):
+        for host,d in devices.items():
+            for a in d["accounts"]:
+                for source in a["clients"]:
+                    if ((source in selected and body.get("mode") not in CLIENT)
+                            or (host in selected and body.get("mode") not in TARGET)):
+                        account_removed.append([source,host,a["user"]])
+    require(len(added)+len(removed)+len(account_removed)<=5000,"单次最多变更 5000 条访问关系，请分批操作")
     changed.update(updates)
     for pair in added+removed:
         changed.update(selected.intersection(pair))
-    summary=dict(added=added,removed=removed,changed=sorted(changed),skipped_self=skipped)
+    summary=dict(added=added,removed=removed,account_removed=sorted(account_removed),
+                 changed=sorted(changed),skipped_self=skipped)
     return summary,updates,attached
 
 
@@ -567,6 +649,10 @@ def commit_plan(action,devices,plan):
             db().execute("UPDATE devices SET "+column+"=? WHERE id=?",(value,ident))
     db().executemany("DELETE FROM grants WHERE client=? AND target=?",summary["removed"])
     db().executemany("INSERT INTO grants VALUES(?,?)",summary["added"])
+    for source,host,user in summary["account_removed"]:
+        db().execute("""DELETE FROM account_grants WHERE client=? AND account IN
+                      (SELECT id FROM ssh_accounts WHERE target=? AND user=?)""",(source,host,user))
+        audit("removed",devices[source]["name"]+" → "+user+"@"+devices[host]["name"])
     for ident in summary["changed"]:
         d=devices[ident]
         if ident in attached:
@@ -676,11 +762,14 @@ def join(fingerprint,b,d):
         require(host and host["status"]=="active" and host["fingerprint"] in (None,fingerprint),
                 "无法匹配可补登记的主机",409)
     if mode in TARGET:
+        login=b.get("user","baogate")
+        require(isinstance(login,str) and re.fullmatch(LOGIN,login),"系统账号名无效")
         address(ip,port)
         parse_key(key,True)
         require(fp(key)!=fingerprint,"设备密钥与 SSH 主机密钥必须分开")
     else:
-        require(ip is None and port is None and key is None)
+        login=None
+        require(ip is None and port is None and key is None and "user" not in b)
     if not d or (d["status"]=="pending" and now()-d["created"]>86400):
         require(one("SELECT count(*) FROM devices WHERE status='pending' AND created>=?",
                     now()-86400)[0]<256,"待审批设备已满",429)
@@ -688,6 +777,7 @@ def join(fingerprint,b,d):
         if d["imported"]:
             require(host and host["id"]==d["id"] and enrolled_mode(d)=="client","登记身份不匹配",409)
         else:
+            require(not key or login==d["user"],"设备的系统账号与原申请不一致",409)
             require((d["name"],enrolled_mode(d),d["platform"],d["address"],d["port"],d["host_key"])==
                     (name,mode,platform,ip,port,key),"此密钥已绑定其他申请",409)
             require(flag("attach:"+d["id"])==(host["id"] if host else None),"补登记的主机不匹配",409)
@@ -698,19 +788,33 @@ def join(fingerprint,b,d):
     db().execute("""INSERT INTO devices(id,name,mode,platform,status,fingerprint,address,port,
         host_key,principal,user,created) VALUES(?,?,?,?,'pending',?,?,?,?,?,?,?)""",
         (ident,name,mode,platform,fingerprint,ip,port,key,
-         "baogate-"+ident if key else None,"baogate" if key else None,now()))
+         "baogate-"+ident if key else None,login or "baogate",now()))
     if host:
         db().execute("INSERT INTO flags VALUES(?,?)",("attach:"+ident,host["id"]))
     audit("join",name)
 
 def allowed(client):
-    q="""SELECT d.* FROM devices d JOIN grants a ON a.target=d.id
-         WHERE a.client=? AND d.status='active' AND d.mode IN ('target','both') ORDER BY d.name"""
-    return list(db().execute(q,(client,)))
-
-def row_info(h):
-    return {**{k:h[k] for k in ("id","name","address","port","host_key","principal","user","ca")},
-            "aliases":json.loads(h["aliases"])}
+    by_host={}
+    ca=None
+    for a in db().execute("""SELECT a.id,a.target,a.user FROM ssh_accounts a
+                             JOIN account_grants ag ON ag.account=a.id
+                             WHERE ag.client=? ORDER BY a.user,a.id""",(client,)):
+        ca=ca or ca_key()
+        by_host.setdefault(a["target"],[]).append(dict(id=a["id"],user=a["user"],
+                                             principal="baogate-"+a["id"],ca=ca))
+    q="""SELECT d.*,g.client AS granted FROM devices d
+         LEFT JOIN grants g ON g.target=d.id AND g.client=?
+         WHERE d.status='active' AND d.mode IN ('target','both') ORDER BY d.name"""
+    result=[]
+    for h in db().execute(q,(client,)):
+        extra=by_host.get(h["id"],[])
+        if not h["granted"] and not extra:
+            continue
+        row={k:h[k] for k in ("id","name","address","port","host_key","imported")}
+        row.update({k:h[k] if h["granted"] else None for k in ("principal","user","ca")})
+        row.update(aliases=json.loads(h["aliases"]),accounts=extra)
+        result.append(row)
+    return result
 
 @app.post("/v1/device")
 def device():
@@ -742,23 +846,31 @@ def device():
         require(d["mode"] in CLIENT and d["status"]=="active","客户端尚未批准或已停用",403)
         rows=allowed(ident)
         if op=="list":
-            return jsonify(targets=[row_info(h) for h in rows])
+            return jsonify(targets=[{k:v for k,v in h.items() if k!="imported"} for h in rows])
         require(op=="sign")
         h=next((h for h in rows if h["id"]==b.get("target")),None)
         require(h,"此设备无权访问该目标",403)
+        if "account" in b:
+            account=next((a for a in h["accounts"] if a["id"]==b["account"]),None)
+            require(account,"此设备无权使用该账号",403)
+            h={**h,**account,"imported":False}
+        require(h["user"] and h["principal"] and h["ca"],"此设备无权使用默认账号",403)
         key=b.get("public_key")
         parse_key(key,True)
         require(fp(key)!=fingerprint and key not in (h["host_key"],h["ca"]),"需要临时用户公钥")
         # Serialize issuance with revocation, including the final authorization check.
         try:
-            cert=issuer.sign(h["principal"],key,bool(h["imported"]))
+            # An imported device keeps its directory identity when its local
+            # account moves to the dedicated device CA.
+            legacy=bool(h["imported"]) and h["principal"]!="baogate-"+h["id"]
+            cert=issuer.sign(h["principal"],key,legacy)
             signed=fmt.load_ssh_public_identity(cert.encode())
             ca=signed.signature_key().public_bytes(fmt.Encoding.OpenSSH,fmt.PublicFormat.OpenSSH).decode()
             if not hmac.compare_digest(ca,h["ca"]):
                 raise ValueError("Untrusted CA")
         except Exception:
             abort(503,description="签发失败，请检查签发服务与 CA")
-        audit("sign",d["name"]+" → "+h["name"])
+        audit("sign",d["name"]+" → "+h["user"]+"@"+h["name"])
         return jsonify(certificate=cert)
 
 init()

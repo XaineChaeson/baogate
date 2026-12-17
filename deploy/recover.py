@@ -157,12 +157,18 @@ def validate_db(con):
     require(con.execute("PRAGMA integrity_check").fetchall() == [("ok",)] and
             not con.execute("PRAGMA foreign_key_check").fetchall(), "Database integrity check failed.")
     tables = dict(con.execute("SELECT name,sql FROM sqlite_schema WHERE type='table'"))
-    require(set(tables) == {"admin", "sessions", "flows", "devices", "grants", "events", "flags", "limits"}
+    base = {"admin", "sessions", "flows", "devices", "grants", "events", "flags", "limits"}
+    accounts = {"ssh_accounts": "id target user created", "account_grants": "client account"}
+    # The previous schema had neither table. Refuse an interrupted migration.
+    require(set(tables) in (base, base | set(accounts))
             and all(sql.upper().startswith("CREATE TABLE ") for sql in tables.values())
             and not con.execute("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view')").fetchone(),
             "Unexpected database schema. Stop and verify the server version.")
-    for name, columns in (("admin", "id kid pub counter"), ("sessions", "digest csrf expiry"),
-                          ("flows", "id purpose binding challenge expiry"), ("events", "id at action name")):
+    definitions = {"admin": "id kid pub counter", "sessions": "digest csrf expiry",
+                   "flows": "id purpose binding challenge expiry", "events": "id at action name"}
+    if "ssh_accounts" in tables:
+        definitions.update(accounts)
+    for name, columns in definitions.items():
         require([row[1] for row in con.execute("PRAGMA table_info(" + name + ")")] == columns.split(),
                 "Unexpected table definition.")
     require(con.execute("SELECT id FROM admin").fetchall() in ([], [(1,)]),
@@ -226,7 +232,7 @@ def main():
             return 0
         require_passkey(args.site)
         print("This removes the administrator passkey, sessions and pending challenges.")
-        print("Device keys, grants, SSH CAs and running SSH connections remain valid.")
+        print("Device keys, SSH accounts, grants, SSH CAs and running SSH connections remain valid.")
         require(input("Type RESET after verifying the full offline backup > ") == "RESET", "Cancelled.")
         preflight(args.site, args.backup)
         require_passkey(args.site)

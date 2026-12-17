@@ -48,9 +48,10 @@ class Recovery(unittest.TestCase):
         self.site, self.copy = Path(folder.name) / "site", Path(folder.name) / "copy"
         (self.site / "data").mkdir(parents=True)
         (self.site / "config").mkdir()
-        for name in ("data/issuer.pem", "config/ca.pub", "config/seed.json",
-                     "issuer.pub", "compose.json", r.BOOTSTRAP):
+        for name in ("data/issuer.pem", "config/ca.pub", "config/seed.json", "issuer.pub", r.BOOTSTRAP):
             (self.site / name).write_text("synthetic-" + name, encoding="utf-8")
+        (self.site / "compose.json").write_text(
+            '{"services":{"app":{"environment":{"BAOGATE_LOGIN":"passkey"}}}}', encoding="utf-8")
         self.db = self.site / r.DB
         with closing(sqlite3.connect(self.db)) as con:
             con.executescript(schema())
@@ -63,6 +64,8 @@ class Recovery(unittest.TestCase):
                 INSERT INTO devices(id,name,mode,platform,status,created) VALUES
                  ('d1','client','client','Linux','active',1),('d2','target','target','Linux','active',1);
                 INSERT INTO grants VALUES ('d1','d2');
+                INSERT INTO ssh_accounts VALUES ('a1','d2','operator',1), ('a2','d2','deploy',1);
+                INSERT INTO account_grants VALUES ('d1','a1');
                 INSERT INTO events VALUES (1,1,'setup','owner');
                 INSERT INTO flags VALUES ('imported','1');
                 INSERT INTO limits VALUES ('example',1,1);
@@ -83,14 +86,16 @@ class Recovery(unittest.TestCase):
     def state(self, path=None):
         with closing(sqlite3.connect(path or self.db)) as con:
             return {name: con.execute("SELECT * FROM " + name).fetchall() for name in
-                    ("admin", "sessions", "flows", "devices", "grants", "flags", "limits", "events")}
+                    ("admin", "sessions", "flows", "devices", "grants", "flags", "limits", "events",
+                     "ssh_accounts", "account_grants")}
 
     def test_preserves_devices_and_keys(self):
         r.preflight(self.site, self.copy)
         self.assertEqual(self.state(), self.before)
         code = r.rotate(self.site)
         after = self.state()
-        for field in ("devices", "grants", "flags", "limits"):
+        for field in ("devices", "grants", "ssh_accounts", "account_grants", "flags", "limits"):
+            self.assertTrue(self.before[field])
             self.assertEqual(self.before[field], after[field])
         for field in ("admin", "sessions", "flows"):
             self.assertFalse(after[field])
@@ -113,8 +118,9 @@ class Recovery(unittest.TestCase):
         self.replace(r.sys, "stderr", new=io.StringIO())
         with patch.object(r.sys, "argv", args):
             self.assertEqual(r.main(), 0)
-        with patch.object(r.sys, "argv", [*args, "--apply"]), patch("builtins.input", return_value="NO"):
+        with patch.object(r.sys, "argv", [*args, "--apply"]), patch("builtins.input", return_value="NO") as prompt:
             self.assertEqual(r.main(), 1)
+            prompt.assert_called_once()
         self.assertEqual(self.state(), self.before)
         self.assertEqual((self.site / r.BOOTSTRAP).read_bytes(), (self.copy / r.BOOTSTRAP).read_bytes())
 
@@ -167,6 +173,27 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(sqlite3.Error):
             r.rotate(self.site)
         self.assertFalse(self.db.exists())
+
+    def test_pre_account_schema_still_supported_without_migration(self):
+        with closing(sqlite3.connect(self.db)) as con:
+            con.executescript("DROP TABLE account_grants; DROP TABLE ssh_accounts;")
+        r.rotate(self.site)
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertFalse(con.execute("SELECT * FROM admin").fetchall())
+            self.assertEqual(con.execute("SELECT * FROM grants").fetchall(), self.before["grants"])
+            self.assertFalse(con.execute("""SELECT 1 FROM sqlite_schema WHERE name IN
+                                          ('ssh_accounts','account_grants')""").fetchall())
+
+    def test_incomplete_or_unknown_account_schema_rejected_before_reset(self):
+        for statement in ("DROP TABLE account_grants", "CREATE TABLE account_grants(client, other)"):
+            with closing(sqlite3.connect(self.db)) as con:
+                con.execute(statement)
+            with self.assertRaises(r.RecoveryError):
+                r.rotate(self.site)
+            with closing(sqlite3.connect(self.db)) as con:
+                for name in ("admin", "sessions", "flows", "events", "ssh_accounts"):
+                    self.assertEqual(con.execute("SELECT * FROM " + name).fetchall(), self.before[name])
+            self.assertEqual((self.site / r.BOOTSTRAP).read_bytes(), (self.copy / r.BOOTSTRAP).read_bytes())
 
     def test_hardlinks_rejected(self):
         saved = self.copy / "config/ca.pub"

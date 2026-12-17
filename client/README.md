@@ -26,9 +26,18 @@ python baogate.py list
 python baogate.py doctor build-host
 python baogate.py go build-host
 python baogate.py go build-host uname -a
+python baogate.py doctor DevUser@build-host
+python baogate.py go DevUser@build-host uname -a
 ```
 
-Use a target name or one of its aliases. Each connection obtains a short SSH
+Use a target name or one of its aliases. A bare name selects the granted
+default login. For an additional account, specify `user@target` exactly as
+shown by `list`. If there is no default grant, a bare name is rejected.
+`doctor` checks the reported login and numeric UID. Root must have UID 0.
+Ordinary accounts may have additional groups. Dedicated legacy accounts
+also undergo a strict group check.
+
+Each connection obtains a short SSH
 user certificate for a fresh Ed25519 key, checks its CA and principal and pins
 the server's Ed25519 host key. The client invokes the system OpenSSH executable
 and ignores local SSH configuration and agents. For additional CA pinning,
@@ -90,50 +99,60 @@ the script leaves existing ACLs and device keys in place. On Unix, protect
 private key. Never share this file. Programs running as the same OS user can
 request signatures. Revoke lost or compromised devices on the server.
 
-## Enroll a Linux SSH target
+## Enroll an existing Linux SSH login
 
-Run from a trusted root console on a Linux host with OpenSSH server, a local
-Ed25519 host key, and standard shadow-utils. Use the target's reachable IP.
-The documentation address below must be replaced. Use `--mode both` if this
-same root identity also needs permission to initiate connections.
+Use trusted local root access and an existing login with a working shell,
+the standard Ed25519 host key, and an existing `~/.ssh/authorized_keys`.
+The effective `AuthorizedKeysFile` for this login must include
+`.ssh/authorized_keys` or `%h/.ssh/authorized_keys`. The standard per-user
+`authorized_keys2` fallback may also be present. The installer leaves it
+untouched and rejects fixed absolute paths and other custom locations.
 
-Review the SSH daemon settings for the dedicated account first. It needs a
-single authorized keys path, strict file checks, Ed25519 certificates and
-public-key-only login. Some distributions enable a second keys file by
-default. A typical per-user section at the end of `sshd_config` is
-
-```text
-Match User baogate
-    AuthorizedKeysFile .ssh/authorized_keys
-    AuthenticationMethods publickey
-    PasswordAuthentication no
-    KbdInteractiveAuthentication no
-```
-
-External key or principal commands, principal files, global SSH user CA trust
-and host-based, GSSAPI or Kerberos login must be disabled for this account.
-The installer runs `sshd -t` and `sshd -T -C` with representative IPv4 and
-IPv6 client addresses. Review additional address-specific Match rules and
-confirm that the running daemon uses the verified configuration. BaoGate
-does not edit or restart the daemon.
+If the file is missing, first verify the intended user's home and SSH
+directory. Run these commands **as the intended login** to create an empty
+file. The exclusive create fails if a file already exists. Never truncate or
+replace existing login keys.
 
 ```sh
-python3 baogate.py --server https://gateway.example.org join --mode target --address 192.0.2.10 --name build-host
+umask 077
+mkdir -p "$HOME/.ssh"
+python3 -c 'from pathlib import Path; (Path.home() / ".ssh/authorized_keys").touch(mode=0o600, exist_ok=False)'
 ```
 
-After approval, the local process creates a dedicated `baogate` account with
-a disabled password, a root-owned home at `/var/lib/baogate/target` and one
-restricted, principal-specific CA trust entry. Account creation starts in
-the expired state. The installer checks group membership, password lock and
-sudo denial before enabling access. It refuses to adopt an existing user,
-home or unrelated SSH trust file. On validation errors it rolls back objects
-created during the attempt. Run `doctor` from an authorized client to test
-actual login. To resume after approval, run `join` from the same trusted
-root console. `status` and `list` never perform local installation.
+Keep a separate management connection open until you have tested the new
+route. Replace the example IP with one reachable by the clients.
 
-For removal, revoke the device and its grants on the server, end existing
-sessions and run `python3 baogate.py remove-target` locally as root. This
-offline command removes the matching trust entry and local account. It does
-not recursively delete files or remove the enrollment record. Server
-revocation alone cannot terminate open SSH sessions or invalidate certificates
-already issued to clients.
+```sh
+sudo -H python3 baogate.py --server https://gateway.example.org join --mode target --address 192.0.2.10 --name build-host
+```
+
+With sudo, the default login is the original operator verified using
+`SUDO_USER` and `SUDO_UID`. Running directly as root selects `root`.
+Use `--user DevUser` to choose another existing account. The login name is
+case-sensitive. Root access gives a client full control of the machine.
+Review the account and both fingerprints before approval. Use `--mode both`
+only if the enrolling root identity should also initiate connections.
+
+Run `sudo -H python3 baogate.py join` again to resume an interrupted
+enrollment. The client verifies the approved user, local UID, home,
+host key and certificate authority. It runs `sshd -t` and checks effective
+settings with `sshd -T -C` in representative IPv4 and IPv6 contexts.
+Review other address-specific rules separately. Unsupported paths, unsafe
+permissions or account changes stop installation.
+
+The installer writes a private backup in root's `~/.baogate` directory and
+adds one restricted CA line for this device's exact principal. Existing
+SSH entries, the account, its groups, and sshd configuration remain in place.
+The certificate restrictions limit SSH features. The shell retains the
+selected account's operating-system privileges.
+
+Run `doctor` from an authorized client to verify login. For removal, revoke
+the grants on the server and end existing sessions. Then run
+`sudo -H python3 baogate.py remove-target` on the target. This removes
+only the exact managed line for an existing account. Other SSH entries and
+the account remain. Server revocation does not terminate running sessions
+or invalidate already issued certificates.
+
+Old enrollments that created a dedicated `baogate` user retain their
+original installation and removal behavior, including removal of that
+dedicated account. Review the enrollment before removing a legacy target.

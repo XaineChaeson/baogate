@@ -298,6 +298,35 @@ label.option:has(input:checked) { background: var(--wash); }
 .scope + .print, .scope + .notice { margin-top: 1.5rem; }
 .scope .line { min-height: 2.4rem; }
 .scope .subtle { margin-right: -.7rem; }
+.scope.logins > .help { margin-bottom: .5rem; }
+.login-row { padding-block: .65rem; }
+.login-row + .login-row, .account-remove { border-top: 1px solid var(--line); }
+.login-row > div { min-width: 0; }
+.login-row small { display: block; }
+.login-name { display: block; font: 600 .91rem/1.6 Consolas,ui-monospace,monospace; overflow-wrap: anywhere; }
+.login-name small { font: 500 .78rem/1.5 "Segoe UI",system-ui,sans-serif; color: inherit; display: inline-block; margin-left: .5rem; }
+.privileged { color: var(--red); font-weight: 600; }
+.account-effect .grant { color: var(--green); }
+#detail > .login-name { font-size: 1.09rem; margin-bottom: .55rem; }
+.login-scope { margin-bottom: 1rem; }
+.login-scope .login-name { margin-top: .36rem; }
+.account-input { display: block; margin: 1.45rem 0 .5rem; font-weight: 600; }
+.account-input input { display: block; font-size: 1rem; font-weight: 400; margin-top: .55rem; }
+.account-input input[aria-invalid=true] { border-color: var(--red); }
+.account-trust { margin: 1rem 0; padding: .85rem 1rem; border-radius: var(--radius); background: var(--paper); }
+.account-trust summary { color: var(--blue); font-weight: 550; cursor: pointer; }
+.account-trust .help { margin-block: .65rem; }
+.account-trust .print { margin-bottom: 0; }
+.account-trust .print code { background: white; font-size: .82rem; line-height: 1.55; }
+.account-effect:not(:empty) { margin-top: 1rem; padding: .9rem; border-radius: var(--radius); background: var(--paper); }
+.account-effect .notice { margin-bottom: 0; }
+.account-effect > * + *, #detail > .help + .help { margin-top: .5rem; }
+.account-remove { margin-top: 1.2rem; padding-top: 1rem; }
+.account-remove button { margin-right: -.5rem; }
+.extra-access { display: grid; gap: .3rem; margin-top: .65rem; }
+.extra-access strong { font-size: .84rem; }
+.changes li .login-name { font-size: .875rem; }
+.changes li .login-name small { display: block; margin-left: 0; }
 .scope .peer-line { padding-block: .42rem; }
 .peer-line .name { font-size: .875rem; }
 .peer-line .glyph { width: 2rem; height: 2rem; border-radius: 8px; }

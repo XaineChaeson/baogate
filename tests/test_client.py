@@ -9,7 +9,7 @@ import tempfile
 import time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives import hashes, serialization as fmt
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
@@ -303,11 +303,56 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(b.Error, "CA fingerprint"):
             b.connect(pinned, legacy, False, [])
         b.request.assert_not_called()
-        for field, value in [("address", "-oProxyCommand=bad"), ("user", "root"), ("aliases", ["SHORT"]),
+        for field, value in [("address", "-oProxyCommand=bad"), ("user", "-root"), ("aliases", ["SHORT"]),
                              ("host_key", one["host_key"]), ("port", True), ("principal", "*")]:
             b.request.return_value = {"targets": [one, dict(legacy, **{field: value})]}
             with self.assertRaises((b.Error, ValueError)):
                 b.targets({})
+
+    def test_account_selection_and_doctor(self):
+        ca = ed()
+        extra = dict(id="b"*32, user="BuildUser", principal="baogate-" + "b"*32, ca=b.public(ca.public_key()))
+        host = dict(row(), user="root", ca=extra["ca"], accounts=[extra])
+        calls = []
+
+        def broker(_, req):
+            if req["op"] == "list":
+                return {"targets": [host]}
+            calls.append(req)
+            self.assertEqual(req["target"], host["id"])
+            selected = extra if req.get("account") == extra["id"] else host
+            return {"certificate": certificate(ca, req["public_key"], [selected["principal"]])}
+
+        self.setup_patch(b, "request", side_effect=broker)
+        rows = b.targets({})
+        self.assertIs(b.select_account(rows, "example"), host)
+        self.assertIs(b.select_account(rows, "root@SHORT"), host)
+        selected = b.select_account(rows, "BuildUser@short")
+        self.assertEqual(selected["id"], host["id"])
+        self.assertEqual(selected["account"], extra["id"])
+        with self.assertRaises(b.Error):
+            b.select_account(rows, "builduser@example")
+        for account, uid, success in ((host, 0, True), (selected, 501, True), (host, 1000, False), (selected, 0, False)):
+            result = types.SimpleNamespace(returncode=0, stdout=f"{account['user']}\n{uid}\n")
+            with patch.object(b.subprocess, "run", return_value=result) as run:
+                if success:
+                    self.assertEqual(b.connect({}, account, True, []), 0)
+                else:
+                    with self.assertRaises(b.Error):
+                        b.connect({}, account, True, [])
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("-l")+1], account["user"])
+                self.assertEqual(cmd[-1], "id -un && id -u")
+        self.assertNotIn("account", calls[0])
+        self.assertEqual(calls[1]["account"], extra["id"])
+        host.update(user=None, principal=None, ca=None)
+        rows = b.targets({})
+        with self.assertRaisesRegex(b.Error, "user@target"):
+            b.select_account(rows, "example")
+        self.assertEqual(b.select_account(rows, "BuildUser@example")["account"], extra["id"])
+        extra["principal"] = "baogate-" + host["id"]
+        with self.assertRaises(b.Error):
+            b.targets({})
 
     def test_sshd_policies(self):
         b.sshd_policy(SSHD)
@@ -321,6 +366,147 @@ class Tests(unittest.TestCase):
                          ("strictmodes yes", "strictmodes no")]:
             with self.subTest(setting=old), self.assertRaises(b.Error):
                 b.sshd_policy(SSHD.replace(old, new))
+
+    def test_existing_login_selection(self):
+        accounts = {name: types.SimpleNamespace(pw_name=name, pw_uid=uid, pw_dir=home, pw_shell="/bin/bash")
+                    for name, uid, home in (("root", 0, "/root"), ("DevUser", 1001, "/home/DevUser"))}
+        by_uid = {u.pw_uid: u for u in accounts.values()}
+        pwd = types.SimpleNamespace(getpwuid=by_uid.__getitem__, getpwnam=accounts.__getitem__)
+        self.setup_patch(b, "sys", types.SimpleNamespace(platform="linux"))
+        with patch.dict(sys.modules, {"pwd": pwd}), patch.object(b.os, "geteuid", return_value=0, create=True), \
+                patch.object(b.os, "getuid", return_value=0, create=True), patch.dict(b.os.environ, {}, clear=True):
+            self.assertEqual(b.enrollment_account()["user"], "root")
+            self.assertEqual(b.enrollment_account("DevUser")["uid"], 1001)
+            with self.assertRaises(b.Error):
+                b.enrollment_account("unknown")
+            with self.assertRaises(b.Error):
+                b.enrollment_account("bad.name")
+            b.os.environ.update(SUDO_USER="DevUser", SUDO_UID="1001")
+            self.assertEqual(b.enrollment_account()["user"], "DevUser")
+            self.assertEqual(b.enrollment_account("root")["uid"], 0)
+            b.os.environ["SUDO_UID"] = "0"
+            with self.assertRaises(b.Error):
+                b.enrollment_account()
+            with patch.object(b.os, "geteuid", return_value=1001):
+                with self.assertRaises(b.Error):
+                    b.enrollment_account("root")
+
+    def test_existing_account_join_and_immutable_user(self):
+        account = {"user": "DevUser", "uid": 1001, "home": "/home/DevUser"}
+        self.setup_patch(b, "enrollment_account", return_value=account)
+        self.setup_patch(b, "local_host_key", return_value=key())
+        ident = dict(backend="file", key=key(), handle="unused")
+        self.setup_patch(b, "identity", return_value=ident)
+        reply = dict(id="a"*32, name="builder", mode="target", fingerprint=b.fingerprint(ident["key"]),
+                     status="pending", user="DevUser")
+        self.setup_patch(b, "request", return_value=reply)
+        with patch.dict(b.os.environ, BAOGATE_URL="https://test.invalid"):
+            self.assertEqual(b.main(["join", "--mode", "target", "--name", "builder",
+                                     "--address", "192.0.2.20", "--user", "DevUser", "--wait", "0"]), 2)
+            sent = b.request.call_args.args[1]
+            self.assertEqual(sent["user"], "DevUser")
+            self.assertNotIn("uid", sent)
+            self.assertNotIn("home", sent)
+            saved = json.loads(self.path.read_bytes())
+            self.assertEqual(saved["local_account"], account)
+            with self.assertRaises(b.Error):
+                b.main(["join", "--user", "root"])
+            with self.assertRaises(b.Error):
+                b.validate_status(saved, dict(reply, user="root"))
+
+    def test_existing_account_policy(self):
+        root = {"user": "root", "uid": 0, "home": "/root"}
+        allowed = SSHD + "permitrootlogin prohibit-password\n"
+        b.sshd_policy(allowed, root)
+        b.sshd_policy(allowed.replace(".ssh/authorized_keys", "%h/.ssh/authorized_keys"), root)
+        b.sshd_policy(allowed.replace(".ssh/authorized_keys", ".ssh/authorized_keys .ssh/authorized_keys2"), root)
+        for keys in ("/root/.ssh/authorized_keys", "/etc/ssh/shared_keys",
+                     ".ssh/authorized_keys /root/.ssh/authorized_keys",
+                     ".ssh/authorized_keys .ssh/other", ".ssh/authorized_keys2"):
+            with self.subTest(keys=keys), self.assertRaisesRegex(b.Error, "per-user"):
+                b.sshd_policy(allowed.replace(".ssh/authorized_keys", keys), root)
+        for blocked in (allowed.replace("prohibit-password", "no"), allowed.replace(".ssh/", ".other/"),
+                        allowed + "forcecommand internal-sftp\n", allowed + "denyusers root\n"):
+            with self.assertRaises(b.Error):
+                b.sshd_policy(blocked, root)
+
+    def test_existing_trust_preserves_keys_and_never_deletes_user(self):
+        h = row()
+        account = {"user": "root", "uid": 0, "home": "/root"}
+        config = dict(id=h["id"], local_account=account,
+                      join=dict(mode="target", host_key=h["host_key"], user="root"))
+        trust = {"user": "root", "principal": h["principal"], "ca": h["ca"]}
+        self.setup_patch(b, "enrollment_account", return_value=account)
+        self.setup_patch(b, "local_host_key", return_value=h["host_key"])
+        self.setup_patch(b, "check_sshd")
+        self.setup_patch(b, "sys", types.SimpleNamespace(platform="linux"))
+        self.setup_patch(b, "save")
+        original = b"# Original entry\r\n" + key().encode() + b" admin"
+        data = [original]
+
+        def edit(user, path, change):
+            self.assertEqual(user, account)
+            data[0] = change(data[0])
+
+        self.setup_patch(b, "edit_authorized_keys", side_effect=edit)
+        with self.assertRaises(b.Error):
+            b.target_account(config, self.path, dict(trust, user="someone"))
+        b.edit_authorized_keys.assert_not_called()
+        b.target_account(config, self.path, trust)
+        self.assertTrue(data[0].startswith(original + b"\nrestrict,pty,cert-authority,principals="))
+        installed = data[0]
+        b.target_account(config, self.path, trust)
+        self.assertEqual(data[0], installed)
+        with patch.object(b.os, "geteuid", return_value=0, create=True):
+            data[0] = installed.replace(b"restrict,pty", b"pty")
+            with self.assertRaises(b.Error):
+                b.target_account(config, self.path, trust, remove=True)
+            data[0] = installed
+            b.target_account(config, self.path, trust, remove=True)
+            self.assertEqual(data[0], original)
+            data[0] = installed + b"# Subsequent independent entry\n"
+            b.target_account(config, self.path, trust, remove=True)
+            self.assertEqual(data[0], original + b"\n# Subsequent independent entry\n")
+        b.subprocess.run.assert_not_called()
+
+    def test_account_file_backup_and_race_checks(self):
+        # Simulated openat descriptors let this Linux-only path run on Windows.
+        account = dict(user="DevUser", uid=1001, home="/home/DevUser")
+        fake = Mock(O_RDONLY=0, O_WRONLY=1, O_NOFOLLOW=2, O_DIRECTORY=4, O_NONBLOCK=8,
+                    O_EXCL=16, O_CREAT=32, path=b.os.path)
+        fake.open.side_effect = lambda name, *a, **kw: {
+            "/": 1, "home": 2, "DevUser": 3, ".ssh": 4, "authorized_keys": 5}.get(name, 6)
+        snapshots = {i: types.SimpleNamespace(st_uid=0 if i < 3 else 1001, st_gid=1001,
+                     st_mode=0o40700 if i < 5 else 0o100600, st_ino=i, st_dev=1, st_nlink=1,
+                     st_size=3, st_ctime_ns=7) for i in range(1, 7)}
+        fake.fstat.side_effect = snapshots.__getitem__
+        fake.stat.side_effect = lambda name, **kw: snapshots[5 if name == "authorized_keys" else 6]
+        fake.fdopen.side_effect = lambda fd, mode: io.BytesIO(b"old" if fd == 5 else b"")
+        fake.listxattr.return_value = []
+        locked = Mock(LOCK_EX=1, LOCK_NB=2)
+        with patch.object(b, "os", fake), patch.dict(sys.modules, {"fcntl": locked}), \
+                patch.object(b, "private_check"), patch.object(b, "exclusive") as backup:
+            def change():
+                b.edit_authorized_keys(account, self.path, lambda raw: raw + b"\nentry\n")
+            change()
+            self.assertEqual(backup.call_args.args[1], b"old")
+            self.assertEqual(backup.call_args.args[0].parent, self.path.parent)
+            fake.fchown.assert_called_once_with(6, 1001, 1001)
+            fake.fchmod.assert_called_once_with(6, 0o600)
+            self.assertEqual(fake.replace.call_args.args[1], "authorized_keys")
+            self.assertEqual(fake.replace.call_args.kwargs, dict(src_dir_fd=4, dst_dir_fd=4))
+            snapshots[5].st_nlink = 2
+            with self.assertRaises(b.Error):
+                change()
+            snapshots[5].st_nlink = 1
+            snapshots[3].st_mode = 0o40777
+            with self.assertRaises(b.Error):
+                change()
+            snapshots[3].st_mode = 0o40700
+            fake.stat.side_effect = lambda *a, **kw: snapshots[6]
+            with self.assertRaisesRegex(b.Error, "Concurrent"):
+                change()
+            self.assertEqual(fake.replace.call_count, 1)
 
     def test_target_install_resume_remove(self):
         host = row()

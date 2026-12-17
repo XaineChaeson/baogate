@@ -104,6 +104,8 @@ class BrokerTest(unittest.TestCase):
         stack.enter_context(patch.object(cli.subprocess, "call", side_effect=AssertionError("Unexpected command")))
         stack.enter_context(patch.object(cli, "post", side_effect=self.bridge))
         stack.enter_context(patch.object(cli, "local_host_key", return_value=self.host))
+        stack.enter_context(patch.object(cli, "enrollment_account",
+                           return_value=dict(user="baogate",uid=1001,home="/home/baogate")))
         stack.enter_context(patch.object(cli, "windows", side_effect=AssertionError("Unexpected key store use")))
         stack.enter_context(patch.dict(os.environ, BAOGATE_URL=ORIGIN))
         # Exercise the portable software signing path on all test platforms.

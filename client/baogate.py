@@ -2,12 +2,13 @@
 """BaoGate device client. Python 3.9+, cryptography >= 41, OpenSSH >= 8.5."""
 import argparse
 import base64
+from contextlib import ExitStack
 import hashlib
 import http.client
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import secrets
@@ -37,6 +38,7 @@ def check(value, message):
 
 
 NAME = r"[a-z][a-z0-9-]{0,39}"
+LOGIN = r"[A-Za-z_][A-Za-z0-9_-]{0,31}"
 ID = r"[a-f0-9]{32}"
 USER = "baogate"
 HOME = Path("/var/lib/baogate/target")
@@ -260,6 +262,9 @@ def request(config, body):
 def private_path(create=False):
     folder = (Path(os.environ["LOCALAPPDATA"]) / "BaoGate" if os.name == "nt"
               else Path.home() / ".baogate")
+    if sys.platform.startswith("linux") and os.geteuid() == 0:
+        import pwd
+        check(folder.parent == Path(pwd.getpwuid(0).pw_dir), "Use sudo -H to keep root state in root's home")
     if os.name == "nt":
         check(folder.is_absolute() and folder.drive and not folder.drive.startswith("\\"),
               "Local Windows profile required")
@@ -324,6 +329,33 @@ def local_host_key():
     return host_public_key()
 
 
+def enrollment_account(user=None):
+    """Resolve the account locally. Never select a login from a gateway reply."""
+    check(sys.platform.startswith("linux") and os.geteuid() == 0, "Run target enrollment as local Linux root")
+    import pwd
+    try:
+        if user is None:
+            sudo, uid = os.environ.get("SUDO_USER"), os.environ.get("SUDO_UID")
+            if sudo is not None or uid is not None:
+                check(sudo and uid and re.fullmatch(r"[0-9]+", uid)
+                      and pwd.getpwuid(int(uid)).pw_name == sudo, "Cannot verify sudo caller")
+                user = sudo
+            else:
+                user = pwd.getpwuid(os.getuid()).pw_name
+        check(isinstance(user, str) and re.fullmatch(LOGIN, user), "Invalid local login name")
+        entry = pwd.getpwnam(user)
+        check(entry.pw_name == user and pwd.getpwuid(entry.pw_uid).pw_name == user
+              and (entry.pw_uid == 0) == (user == "root"), "Ambiguous account identity")
+    except (KeyError, OverflowError):
+        raise Error("Requested account does not exist locally") from None
+    home = PurePosixPath(entry.pw_dir)
+    check(home.anchor == "/" and home.name and ".." not in home.parts and str(home) == entry.pw_dir
+          and entry.pw_dir.isprintable(), "Invalid account home")
+    check(entry.pw_shell.startswith("/") and PurePosixPath(entry.pw_shell).name not in ("false", "nologin"),
+          "Account has no login shell")
+    return dict(user=user, uid=entry.pw_uid, home=str(home))
+
+
 def ca_pins(config):
     pins = config.get("ca_pins", [])
     check(isinstance(pins, list), "Invalid SSH CA pins")
@@ -344,7 +376,7 @@ def verify_ca(ca, config):
 
 
 def trust_line(config, trust):
-    check(re.fullmatch(ID, config["id"]) and trust["user"] == USER and
+    check(re.fullmatch(ID, config["id"]) and trust["user"] == config["join"].get("user", USER) and
           trust["principal"] == "baogate-" + config["id"] and
           trust["ca"] != config["join"].get("host_key"), "Unexpected local SSH account or principal")
     verify_ca(trust["ca"], config)
@@ -370,13 +402,39 @@ def root_command(argv, allow_error=False):
     return result
 
 
-def sshd_policy(text):
+def sshd_policy(text, account=None):
     fields = {}
     for line in text.splitlines():
         parts = line.split()
         if parts:
             fields.setdefault(parts[0].lower(), []).extend(parts[1:])
     paths = fields.get("authorizedkeysfile", [])
+    check(HOST_FILE.with_suffix("").as_posix() in fields.get("hostkey", []) and
+          "ssh-ed25519" in ",".join(fields.get("hostkeyalgorithms", [])).split(",") and
+          "ssh-ed25519-cert-v01@openssh.com" in ",".join(fields.get("pubkeyacceptedalgorithms", [])).split(","),
+          "Ed25519 host key or SSH user certificates unavailable")
+    if account:
+        user = account["user"]
+        primary = {".ssh/authorized_keys", "%h/.ssh/authorized_keys"}
+        check(any(item in primary for item in paths)
+              and set(paths) <= primary | {name + "2" for name in primary},
+              "Require per-user AuthorizedKeysFile .ssh/authorized_keys or %h/.ssh/authorized_keys")
+        check(fields.get("pubkeyauthentication") == ["yes"] and fields.get("strictmodes") == ["yes"]
+              and any(m in ("any", "publickey") for m in fields.get("authenticationmethods", []))
+              and fields.get("forcecommand", ["none"]) == ["none"]
+              and fields.get("chrootdirectory", ["none"]) == ["none"], "Unsupported SSH login policy")
+        if user == "root":
+            check(fields.get("permitrootlogin") in (["yes"], ["prohibit-password"], ["without-password"]),
+                  "sshd does not allow root certificate login")
+        check(("allowusers" not in fields or user in fields["allowusers"]) and
+              all(re.fullmatch(LOGIN, name) and name != user for name in fields.get("denyusers", [])),
+              "SSH user restrictions differ")
+        if fields.get("allowgroups") or fields.get("denygroups"):
+            groups = root_command(["/usr/bin/id", "-Gn", user]).stdout.split()
+            check(groups and (not fields.get("allowgroups") or set(groups).intersection(fields["allowgroups"]))
+                  and all(re.fullmatch(LOGIN, name) and name not in groups for name in fields.get("denygroups", [])),
+                  "SSH group restrictions differ")
+        return
     check(len(paths) == 1 and paths[0] in (".ssh/authorized_keys", "%h/.ssh/authorized_keys",
           str(HOME / ".ssh/authorized_keys")), "Require only AuthorizedKeysFile .ssh/authorized_keys")
     for option in ("trustedusercakeys", "authorizedkeyscommand", "authorizedprincipalscommand",
@@ -390,21 +448,17 @@ def sshd_policy(text):
           (fields.get("authenticationmethods") == ["any"] and
            fields.get("passwordauthentication") == ["no"] and
            fields.get("kbdinteractiveauthentication") == ["no"]), "Require public-key-only SSH")
-    check(HOST_FILE.with_suffix("").as_posix() in fields.get("hostkey", []) and
-          "ssh-ed25519" in ",".join(fields.get("hostkeyalgorithms", [])).split(",") and
-          "ssh-ed25519-cert-v01@openssh.com" in ",".join(fields.get("pubkeyacceptedalgorithms", [])).split(","),
-          "Ed25519 host key or SSH user certificates unavailable")
 
 
-def check_sshd(enrollment):
+def check_sshd(enrollment, account=None):
     address = endpoint(enrollment["address"], enrollment["port"])
     root_command(["/usr/sbin/sshd", "-t"])
     # Probe representative Match contexts. This cannot enumerate arbitrary
     # address-dependent rules, so the operator must review such exceptions.
     for peer in ("192.0.2.1", "2001:db8::1"):
         context = "user=%s,host=client.invalid,addr=%s,laddr=%s,lport=%d" % (
-            USER, peer, address, enrollment["port"])
-        sshd_policy(root_command(["/usr/sbin/sshd", "-T", "-C", context]).stdout)
+            account["user"] if account else USER, peer, address, enrollment["port"])
+        sshd_policy(root_command(["/usr/sbin/sshd", "-T", "-C", context]).stdout, account)
 
 
 def check_restricted_user():
@@ -433,6 +487,109 @@ def check_auth(auth, line):
           "Unexpected SSH trust file")
 
 
+def edit_authorized_keys(account, path, edit):
+    """Replace one existing regular file through verified directory descriptors."""
+    import fcntl
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    home = PurePosixPath(account["home"])
+    filename = "authorized_keys"
+    with ExitStack() as close:
+        parent = os.open("/", flags)
+        close.callback(os.close, parent)
+        for i, part in enumerate((*home.parts[1:], ".ssh"), 1):
+            parent = os.open(part, flags, dir_fd=parent)
+            close.callback(os.close, parent)
+            info = os.fstat(parent)
+            owners = (0, account["uid"]) if i >= len(home.parts) - 1 else (0,)
+            check(info.st_uid in owners and not info.st_mode & 0o022, "Unsafe home or .ssh ownership/mode")
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        old = close.enter_context(os.fdopen(fd, "rb"))
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        meta = os.fstat(fd)
+        check(stat.S_ISREG(meta.st_mode) and meta.st_uid in (0, account["uid"]) and meta.st_nlink == 1
+              and not meta.st_mode & 0o7022 and meta.st_size <= 4 * 1024 * 1024,
+              "Unsafe or unsupported authorized_keys")
+        original = old.read(meta.st_size + 1)
+        check(len(original) == meta.st_size and b"\0" not in original, "Invalid authorized_keys")
+        replacement = edit(original)
+        if replacement == original:
+            return
+        # The backup stays in the root-only enrollment directory, never in a
+        # login user's SSH search path. Preserve existing mode, owner and labels.
+        private_check(path.parent, True)
+        exclusive(path.parent / ("authorized_keys-" + secrets.token_hex(12) + ".bak"), original)
+        temp = ".baogate-" + secrets.token_hex(16)
+        new = os.open(temp, os.O_WRONLY | os.O_NOFOLLOW | os.O_EXCL | os.O_CREAT, 0o600, dir_fd=parent)
+        staged = close.enter_context(os.fdopen(new, "wb"))
+        try:
+            staged.write(replacement)
+            staged.flush()
+            os.fchown(new, meta.st_uid, meta.st_gid)
+            os.fchmod(new, stat.S_IMODE(meta.st_mode))
+            attrs = lambda f: {k: os.getxattr(f, k) for k in os.listxattr(f)}
+            check(attrs(fd) == attrs(new), "Cannot safely preserve authorized_keys ACLs or labels")
+            os.fsync(new)
+            current = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+            check(os.path.samestat(current, meta) and current.st_ctime_ns == meta.st_ctime_ns and
+                  os.path.samestat(os.stat(temp, dir_fd=parent, follow_symlinks=False), os.fstat(new)),
+                  "Concurrent authorized_keys change")
+            os.replace(temp, filename, src_dir_fd=parent, dst_dir_fd=parent)
+            temp = None
+            os.fsync(parent)
+        finally:
+            if temp is not None:
+                os.unlink(temp, dir_fd=parent)
+
+
+def existing_target(config, path, trust, line, remove):
+    account = config["local_account"]
+    check(enrollment_account(config["join"]["user"]) == account, "Enrolled account UID or home changed")
+    state = config.get("installed")
+    if state:
+        check(state.get("kind") == "existing" and state["trust"] == trust and state["uid"] == account["uid"],
+              "Existing account trust changed")
+    else:
+        check(not remove, "No managed trust entry")
+    if not remove:
+        check_sshd(config["join"], account)
+    marker = trust["principal"].encode("ascii")
+    entry = line[:-1] + b" " + marker + b"\n"
+
+    def edit(raw):
+        rows = raw.splitlines(keepends=True)
+        matches = [i for i, item in enumerate(rows) if marker in item]
+        if matches:
+            check(state and len(matches) == 1 and rows[matches[0]] == entry,
+                  "Existing or modified SSH trust entry")
+            if not remove:
+                return raw
+            del rows[matches[0]]
+            result = b"".join(rows)
+            if state["separator"] and result.endswith(b"\n") and (
+                    hashlib.sha256(result[:-1]).hexdigest() == state["before"]):
+                return result[:-1]
+            return result
+        check(not remove and not (state and state.get("ready")), "Managed SSH trust missing")
+        check(trust["ca"].split()[1].encode("ascii") not in raw, "CA already present in authorized_keys")
+        before = hashlib.sha256(raw).hexdigest()
+        check(not state or state["before"] == before, "Account keys changed during enrollment")
+        separator = bool(raw and not raw.endswith(b"\n"))
+        if not state:
+            # Persist the intent before replacement so a retry recognizes only
+            # this exact entry, including after interruption during installation.
+            config["installed"] = dict(kind="existing", trust=trust, uid=account["uid"], before=before,
+                                       separator=separator, ready=False)
+            save(path, config)
+        return raw + (b"\n" if separator else b"") + entry
+
+    edit_authorized_keys(account, path, edit)
+    if remove:
+        config["removed"] = True
+    else:
+        config["installed"]["ready"] = True
+    save(path, config)
+
+
 def target_account(config, path, trust, remove=False):
     enrollment = config["join"]
     check(enrollment["mode"] in ("target", "both"), "No target enrollment")
@@ -441,6 +598,10 @@ def target_account(config, path, trust, remove=False):
     else:
         check(local_host_key() == enrollment["host_key"], "Local target key changed")
     line = trust_line(config, trust)
+    if "user" in enrollment:
+        return existing_target(config, path, trust, line, remove)
+    check("local_account" not in config and config.get("installed", {}).get("kind") != "existing",
+          "Refusing to adopt an existing login as a dedicated account")
     import pwd
     sshdir = HOME / ".ssh"
     auth = sshdir / "authorized_keys"
@@ -526,6 +687,8 @@ def validate_status(config, reply):
           and re.fullmatch(ID, reply["id"]) and config.get("id", reply["id"]) == reply["id"]
           and reply["fingerprint"] == fingerprint(config["key"]) and
           all(reply[k] == config["join"][k] for k in ("name", "mode")), "Enrollment identity mismatch")
+    if "user" in config["join"] and reply.get("user") is not None:
+        check(reply["user"] == config["join"]["user"], "Gateway changed the requested account")
 
 
 def resume(config, path, wait, submit=False, *, with_role=False):
@@ -563,29 +726,59 @@ def targets(config):
     check(isinstance(rows, list), "Invalid directory")
     ids, names, principals, keys, endpoints = (set() for _ in range(5))
     for row in rows:
-        ident, name, principal, user = (row[k] for k in ("id", "name", "principal", "user"))
-        check(re.fullmatch(ID, ident) and re.fullmatch(NAME, name) and
-              re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user) and user != "root", "Unsafe target identity")
-        if user == USER or principal.startswith("baogate-"):
-            check(user == USER and principal == "baogate-" + ident, "Invalid managed SSH principal")
-        else:
-            check(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", principal), "Invalid imported SSH principal")
-        check_key(row["ca"])
+        ident, name = row["id"], row["name"]
+        check(re.fullmatch(ID, ident) and re.fullmatch(NAME, name) and "account" not in row,
+              "Unsafe target identity")
         host = check_key(row["host_key"])
         addr = endpoint(row["address"], row["port"])
-        check(ident not in ids and principal not in principals and host not in keys and host != row["ca"]
+        check(ident not in ids and host not in keys
               and (addr, row["port"]) not in endpoints, "Duplicate target binding")
         ids.add(ident)
         keys.add(host)
-        principals.add(principal)
         endpoints.add((addr, row["port"]))
+        extra = row.get("accounts", [])
+        check(isinstance(extra, list), "Invalid account list")
+        users = set()
+        if row["user"] is None:
+            check(row["principal"] is None and row["ca"] is None and extra, "No authorized account")
+        for account in ([row] if row["user"] is not None else []) + extra:
+            user, principal, ca = (account[k] for k in ("user", "principal", "ca"))
+            check(isinstance(user, str) and re.fullmatch(LOGIN, user) and user not in users,
+                  "Invalid or duplicate account")
+            check(isinstance(principal, str) and principal not in principals and
+                  isinstance(ca, str) and check_key(ca) != host, "Invalid account binding")
+            if account is not row:
+                check(re.fullmatch(ID, account["id"]) and account["id"] not in ids, "Duplicate account ID")
+                ids.add(account["id"])
+            if account is not row or user == USER or principal.startswith("baogate-"):
+                check(principal == "baogate-" + account["id"], "Invalid managed SSH principal")
+            else:
+                check(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", principal), "Invalid imported SSH principal")
+            users.add(user)
+            principals.add(principal)
         aliases = row.get("aliases", [])
         check(isinstance(aliases, list), "Invalid target aliases")
         for label in [name] + aliases:
-            check(isinstance(label, str) and label and label.isprintable() and label.strip() == label
+            check(isinstance(label, str) and label and "@" not in label and label.isprintable() and label.strip() == label
                   and label.casefold() not in names, "Ambiguous target name")
             names.add(label.casefold())
     return rows
+
+
+def select_account(rows, selector):
+    user, sep, target = selector.rpartition("@")
+    check(not sep or re.fullmatch(LOGIN, user), "Invalid SSH account")
+    for row in rows:
+        if target.casefold() not in [n.casefold() for n in [row["name"]] + row.get("aliases", [])]:
+            continue
+        if not sep or user == row["user"]:
+            check(row["user"] is not None, "No default account granted. Specify user@target")
+            return row
+        for account in row.get("accounts", []):
+            if account["user"] == user:
+                return dict(row, account=account["id"], user=user, principal=account["principal"], ca=account["ca"])
+        raise Error("No grant for that account")
+    raise Error("No authorized target with that name")
 
 
 def verify_cert(row, pubkey, line):
@@ -608,7 +801,10 @@ def connect(config, row, doctor, command):
     verify_ca(row["ca"], config)
     private = ed25519.Ed25519PrivateKey.generate()
     pubkey = public(private.public_key())
-    result = request(config, dict(op="sign", target=row["id"], public_key=pubkey))
+    body = dict(op="sign", target=row["id"], public_key=pubkey)
+    if "account" in row:
+        body["account"] = row["account"]
+    result = request(config, body)
     line = result["certificate"].strip()
     verify_cert(row, pubkey, line)
     with tempfile.TemporaryDirectory(dir=private_path().parent) as tmp:
@@ -630,10 +826,15 @@ def connect(config, row, doctor, command):
         cmd = [ssh_executable(), "-F", "none"] + [arg for opt in options for arg in ("-o", opt)]
         cmd.extend(["-p", str(row["port"]), "-i", str(key), "-l", row["user"], row["address"]])
         if doctor:
-            result = subprocess.run(cmd + ["id -un && id -u && id -Gn"], timeout=25, capture_output=True, text=True)
+            strict = row["user"] == USER or not row["principal"].startswith("baogate-")
+            probe = "id -un && id -u" + (" && id -Gn" if strict else "")
+            result = subprocess.run(cmd + [probe], timeout=25, capture_output=True, text=True)
             lines = result.stdout.splitlines()
-            check(result.returncode == 0 and len(lines) == 3 and lines[0] == lines[2] == row["user"]
-                  and int(lines[1]) >= 1000, "SSH identity or group check failed")
+            check(result.returncode == 0 and len(lines) == (3 if strict else 2)
+                  and lines[0] == row["user"] and re.fullmatch(r"[0-9]+", lines[1]), "SSH identity check failed")
+            uid = int(lines[1])
+            check((uid == 0) == (row["user"] == "root") and
+                  (not strict or (uid >= 1000 and lines[2] == row["user"])), "SSH UID or group check failed")
             print("Verified", row["name"], row["user"], fingerprint(row["host_key"]))
             return 0
         return subprocess.call(cmd + ([shlex.join(command)] if command else []))
@@ -647,6 +848,7 @@ def main(argv=None):
     enroll = sub.add_parser("join", aliases=["init"])
     enroll.add_argument("--mode", choices=["client", "target", "both"])
     enroll.add_argument("--name")
+    enroll.add_argument("--user", help="Existing Linux login for a new target (default: sudo caller or local user)")
     enroll.add_argument("--attach", metavar="HOSTNAME", help="Apply as a client on an imported Linux target")
     enroll.add_argument("--address")
     enroll.add_argument("--port", type=int)
@@ -683,7 +885,7 @@ def main(argv=None):
             if "attach_host_key" in saved:
                 check(saved["mode"] == "client" and host_public_key() == saved["attach_host_key"],
                       "Local SSH host public key changed")
-            for field in ("mode", "name", "address", "port"):
+            for field in ("mode", "name", "address", "port", "user"):
                 value = getattr(args, field)
                 check(value is None or value == config["join"].get(field), "Device settings cannot be overwritten")
             check(not args.ca_fingerprint or set(args.ca_fingerprint) == ca_pins(config), "CA pins changed")
@@ -695,12 +897,16 @@ def main(argv=None):
         check(re.fullmatch(NAME, name), "Use --name with a short lowercase hostname")
         mode = args.mode or "client"
         body = dict(op="join", name=name, mode=mode, platform=platform.system())
+        account = None
+        check(args.user is None or mode in ("target", "both"), "--user requires target or both mode")
         if args.attach is not None:
             body["attach_host_key"] = host_public_key()
         elif mode in ("target", "both"):
             check(args.address, "Supply --address for Linux targets")
             port = args.port if args.port is not None else 22
-            body.update(address=endpoint(args.address, port), port=port, host_key=local_host_key())
+            account = enrollment_account(args.user)
+            body.update(address=endpoint(args.address, port), port=port, host_key=local_host_key(),
+                        user=account["user"])
         else:
             check(args.address is None and args.port is None, "Client enrollment has no target address")
         pins = sorted(ca_pins({"ca_pins": args.ca_fingerprint or []}))
@@ -708,11 +914,13 @@ def main(argv=None):
         if trusted and not pins:
             pins = sorted(trusted)
         config = dict(server=url, join=body, ca_pins=pins, **identity(args.require_tpm))
+        if account:
+            config["local_account"] = account
         save(path, config, initial=True)
     if args.action == "remove-target":
         check(config.get("installed") and not config.get("removed"), "No locally installed target")
         target_account(config, path, config["installed"]["trust"], remove=True)
-        print("Removed local SSH trust and account. Revoke the device on the server separately.")
+        print("Removed managed SSH trust. Revoke the device on the server separately.")
         return 0
     if trusted:
         pinned = ca_pins(config)
@@ -725,6 +933,8 @@ def main(argv=None):
         host_key = config["join"].get("host_key") or config["join"].get("attach_host_key")
         if host_key:
             print("SSH host", fingerprint(host_key), flush=True)
+        if "user" in config["join"]:
+            print("SSH account", config["join"]["user"], flush=True)
         if joining and args.wait:
             print("Waiting for device approval. Run join again to resume.", flush=True)
     state, role = resume(config, path, args.wait if joining else 0, submit=joining, with_role=True)
@@ -739,13 +949,12 @@ def main(argv=None):
     rows = targets(config)
     if args.action == "list":
         for row in rows:
-            print(row["name"], *row.get("aliases", []), fingerprint(row["host_key"]),
-                  "CA" if trusted_ca(row["ca"], config) else "UNTRUSTED CA", fingerprint(row["ca"]))
+            print(row["name"], *row.get("aliases", []), fingerprint(row["host_key"]))
+            for account in ([row] if row["user"] is not None else []) + row.get("accounts", []):
+                print(" ", account["user"] + "@" + row["name"], "(default)" if account is row else "(explicit)",
+                      "CA" if trusted_ca(account["ca"], config) else "UNTRUSTED CA", fingerprint(account["ca"]))
         return 0
-    for row in rows:
-        if args.target.casefold() in [name.casefold() for name in [row["name"]] + row.get("aliases", [])]:
-            return connect(config, row, args.action == "doctor", getattr(args, "command", []))
-    raise Error("No authorized target with that name")
+    return connect(config, select_account(rows, args.target), args.action == "doctor", getattr(args, "command", []))
 
 
 if __name__ == "__main__":

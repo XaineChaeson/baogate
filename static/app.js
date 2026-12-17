@@ -29,6 +29,8 @@ const directions = {outgoing:"可以访问谁", incoming:"允许谁访问"};
 const verbs = {role:"调整模式", access:"调整权限", approve:"批准接入", reject:"拒绝申请", revoke:"撤销设备"};
 const statuses = {active: "已启用", pending: "待审批", installing: "安装中", rejected: "已拒绝", revoked: "已撤销"};
 const actions = {setup: "绑定管理员通行密钥", login: "管理员登录", import: "导入主机", join: "提交接入申请",
+  account_register: "添加登录账号", account_access: "调整账号权限", account_remove: "移除登录账号",
+  account_default: "迁移默认登录账号", added: "添加访问授权", removed: "移除访问授权", attach: "补登记发起身份",
   admin_reset: "重置管理员登录方式", role: "调整连接模式",
   approve: "批准接入", reject: "拒绝申请", revoke: "撤销设备", activate: "启用设备", access: "更新访问权限", sign: "签发 SSH 证书"};
 const session = {authenticated: false, setup: false, oidc: false, csrf: ""};
@@ -333,7 +335,11 @@ function deviceName(d) {
   return d.name || d.id;
 }
 
-function identity(d, small = false) {
+function sshUser(d) {
+  return d.ssh_user || (d.attach_to && state.devices.find(host => host.id === d.attach_to)?.ssh_user);
+}
+
+function identity(d, small = false, showAccount = true) {
   const group = node("div", "identity");
   const glyph = node("span", "glyph");
   glyph.append(icon(d.mode));
@@ -341,9 +347,15 @@ function identity(d, small = false) {
   const title = node("bdi", "name", deviceName(d));
   title.title = deviceName(d);
   text.append(title);
-  const lines = small ? [address(d), d.ssh_user ? "账号 " + d.ssh_user : d.platform] :
-    [d.platform, d.ssh_user ? "SSH · " + d.ssh_user : d.imported ? "已导入" : ""];
-  if (lines.some(Boolean)) text.append(node("small", "", lines.filter(Boolean).join(" · ")));
+  const user = showAccount && sshUser(d);
+  const fields = small ? [address(d),user ? "" : d.platform] : [d.platform,d.imported ? "已导入" : ""];
+  const meta = node("small","",fields.filter(Boolean).join(" · "));
+  if (user) {
+    if (meta.textContent) meta.append(" · ");
+    meta.append(node("bdi",user === "root" ? "privileged" : "",user === "root" ? "root · 最高权限" : "SSH " + user));
+    if (d.accounts?.length && !small) meta.append(" +" + d.accounts.length);
+  }
+  if (meta.textContent) text.append(meta);
   if (d.attach_to) text.append(node("small","attach","增加发起权限 · 单独审批"));
   group.append(glyph, text);
   return group;
@@ -369,7 +381,8 @@ function modeMatches(d, mode) {
 }
 
 function searchable(d, query) {
-  return !query || [deviceName(d),d.platform,address(d),d.fingerprint,d.host_fingerprint,d.ssh_user].some(
+  return !query || [deviceName(d),d.platform,address(d),d.fingerprint,d.host_fingerprint,d.ssh_user,
+    ...(d.accounts || []).map(account => account.user)].some(
     value => String(value || "").toLowerCase().includes(query));
 }
 
@@ -629,7 +642,7 @@ function deviceInfo(d) {
   const info = node("dl");
   row(info,"连接模式",label(modeHelp,d.mode,"未知"));
   row(info,"SSH 地址",address(d));
-  if (d.ssh_user) row(info,"SSH 登录账号",d.ssh_user);
+  if (sshUser(d)) row(info,"默认 SSH 账号",accountName(sshUser(d)));
   row(info,"登记时间",dateTime(d.created));
   row(info,"最近活动",dateTime(d.last_seen));
   return info;
@@ -720,14 +733,13 @@ function openDetails(d) {
   if (d.status === "pending") return approval();
   const active = d.status === "active";
   const children = [hero(d),deviceInfo(d)];
-  if (d.ssh_user) children.push(node("p","help","连接时使用目标主机的本地账号 " +
-      d.ssh_user + "。更改连接方向不会改变该账号的系统权限。"));
   if (d.status === "installing") children.push(node("p","notice","等待设备安装 SSH 信任并报告完成。启用后请另行测试实际连接。"));
   if (active) {
     const edit = button("调整模式","",() => roleEditor(backToCurrent()));
     children.push(edit);
   }
   if (active || d.status === "installing") {
+    if (d.ssh_user) children.push(accountList(d));
     children.push(permissionSummary(d,"outgoing"),permissionSummary(d,"incoming"));
     if (active) children.push(...attachmentHelp([d]));
   }
@@ -740,6 +752,171 @@ function openDetails(d) {
 
 function linked(d,peer,out) {
   return out ? (d.targets || []).includes(peer.id) : (peer.targets || []).includes(d.id);
+}
+
+function accountName(user,host) {
+  const name = node("bdi",user === "root" ? "login-name privileged" : "login-name",
+    host ? user + "@" + host : user);
+  if (user === "root") name.append(node("small","","系统最高权限"));
+  return name;
+}
+
+function canManageAccounts(d) {
+  return d.status === "active" && isHost(d);
+}
+
+function accountList(d) {
+  const section = node("section","scope logins");
+  const accounts = d.accounts || [];
+  const title = node("div","line");
+  title.append(node("strong","","登录账号"));
+  const editable = canManageAccounts(d);
+  if (editable && accounts.length < 64) {
+    title.append(button("添加账号","subtle",() => registerAccount(d,backToCurrent())));
+  }
+  section.append(title,node("p","help","每个系统账号独立授权，连接时使用 账号@设备名。"));
+  if (!editable) section.append(node("p","help","主机启用并允许被访问后才能更改账号。"));
+  else if (accounts.length >= 64) section.append(node("p","help","这台主机已达到 64 个额外账号的上限。"));
+  function entry(user,count,account) {
+    const line = node("div","line login-row");
+    const info = node("div");
+    info.append(accountName(user,deviceName(d)),
+      node("small","",(account ? "额外账号" : "默认账号") + " · 已授权 " + count + " 台"));
+    line.append(info);
+    if (account || editable) {
+      const manage = button(editable ? "管理" : "查看","subtle",() => {
+        if (account) accountEditor(d,account,backToCurrent());
+        else accessEditor("incoming",backToCurrent());
+      });
+      manage.setAttribute("aria-label",manage.textContent + "账号 " + user);
+      line.append(manage);
+    }
+    section.append(line);
+  }
+  entry(d.ssh_user,[...editing.index.values()].filter(source => linked(d,source,false)).length);
+  for (const account of accounts) entry(account.user,account.clients.length,account);
+  return section;
+}
+
+function changeAccount(d,action,fields) {
+  if (!editing?.revision || editing.devices.length !== 1 || editing.devices[0] !== d || !canManageAccounts(d)) {
+    return note("detail-error","主机状态已变化，请刷新后重试。");
+  }
+  submitChange("accounts",{revision:editing.revision,target:d.id,action,...fields});
+}
+
+function registerAccount(d,back) {
+  const label = node("label","account-input","现有系统账号");
+  const input = node("input");
+  input.name = "user";
+  input.type = "text";
+  input.placeholder = "例如 deploy";
+  input.spellcheck = false;
+  input.autocomplete = "off";
+  input.autocapitalize = "none";
+  input.required = true;
+  label.append(input);
+  const hint = node("p","help","长度为 1 到 32 个字符，以英文字母或下划线开头，还可使用数字和连字符。");
+  const effect = node("div","account-effect");
+  effect.setAttribute("aria-live","polite");
+  const register = button("添加账号","primary",() => {
+    if (validate()) changeAccount(d,"register",{user:input.value.trim()});
+  });
+  function validate() {
+    const user = input.value.trim();
+    const invalid = !/^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$/.test(user);
+    const duplicate = d.ssh_user === user || (d.accounts || []).some(a => a.user === user);
+    register.disabled = invalid || duplicate;
+    input.setAttribute("aria-invalid",String(Boolean(user && register.disabled)));
+    effect.replaceChildren();
+    if (!user) return false;
+    if (register.disabled) {
+      effect.append(node("p","notice trouble",duplicate ? "该账号已经登记。" : "账号名格式有误，请按上面的规则填写。"));
+      return false;
+    }
+    effect.append(accountName(user,deviceName(d)),node("p","help","初始授权为 0 台，不影响任何现有账号。"));
+    return true;
+  }
+  validate();
+  input.addEventListener("input",validate);
+  showDrawer("添加登录账号",[hero(d),node("p","help","请使用这台主机上已有的 SSH 账号。BaoGate 不会创建系统用户，也无需重新登记设备。添加后需将公钥授权行安装到对应账号。"),
+    label,hint,effect],[cancel(back),register]);
+  input.focus();
+}
+
+function accountTrust(account,open,removing=false) {
+  const section = node("details","account-trust");
+  section.open = open;
+  section.append(node("summary","","查看公钥授权行"));
+  if (account.trust) {
+    section.append(node("p","help",removing ? "只删除与下方完全相同的公钥授权行。" :
+      "将下方完整的一行追加到 " + account.user + " 的 ~/.ssh/authorized_keys，保留原有内容。"),
+      printKey("公钥授权行",account.trust));
+  } else section.append(node("p","notice","未取得公钥授权行，请刷新后重试。"));
+  return section;
+}
+
+function accountEditor(d,account,back,created=false) {
+  const heading = accountName(account.user,deviceName(d));
+  const explanation = node("p","help",(created ? "已登记账号，尚未授权任何设备。" : "") +
+    "未安装公钥授权行时无法通过此账号登录。登录后具有该账号的现有系统权限。");
+  const children = [heading,explanation,accountTrust(account,created)];
+  if (!canManageAccounts(d)) {
+    children.push(node("p","help","此主机暂不可被访问，账号管理已暂停。"));
+    return showDrawer("登录账号",children,[cancel(back)]);
+  }
+  const picker = peerPicker("incoming","clients","谁能使用这个账号","replace",[d],null,account.clients);
+  const effect = node("div","account-effect");
+  effect.setAttribute("aria-live","polite");
+  const save = button("保存权限","primary",() => {
+    if (update()) changeAccount(d,"access",{account:account.id,clients:picker.selected()});
+  });
+  const current = new Set(account.clients);
+  const unavailable = account.clients.filter(id => {
+    const peer = editing.index.get(id);
+    return !peer || !isClient(peer) || peer.status !== "active" || peer.id === d.id;
+  });
+  function update() {
+    const selected = new Set(picker.selected());
+    const added = [...selected].filter(id => !current.has(id));
+    const removed = [...current].filter(id => !selected.has(id));
+    effect.replaceChildren();
+    save.disabled = unavailable.length > 0 || !added.length && !removed.length;
+    if (unavailable.length) {
+      effect.append(node("p","notice","已有授权包含状态异常的设备。为避免覆盖原授权，请先刷新。"));
+      return false;
+    }
+    if (added.length) effect.append(node("p","grant","新增 " + added.length + " 台 · " + added.map(reference).join("、")));
+    if (removed.length) {
+      effect.append(node("p","privileged","移除 " + removed.length + " 台 · " + removed.map(reference).join("、")),
+        node("p","help","移除后停止签发新证书，现有证书和已建立的连接仍可能有效。"));
+    }
+    if (added.length || removed.length) {
+      effect.append(node("p","help","保存后仅 " + selected.size + " 台设备可使用 " + account.user + "。其他账号不变。"));
+    }
+    save.textContent = save.disabled ? "保存权限" : "保存权限（" +
+      [added.length ? "+" + added.length : "",removed.length ? "−" + removed.length : ""].filter(Boolean).join(" / ") + "）";
+    return !save.disabled;
+  }
+  const remove = button("移除账号","danger-quiet",() => confirmRemoveAccount(d,account,backToCurrent()));
+  const line = node("div","line account-remove");
+  line.append(node("small","","只移除 BaoGate 中的登记"),remove);
+  picker.section.addEventListener("change",update);
+  update();
+  children.push(picker.section,effect,line);
+  showDrawer("管理登录账号",children,[cancel(back),save]);
+}
+
+function confirmRemoveAccount(d,account,back) {
+  const names = account.clients.map(reference);
+  const impact = names.length ? "以下 " + names.length + " 台设备将失去此账号的授权。" + names.join("、") :
+    "当前没有设备获准使用此账号。";
+  const children = [accountName(account.user,deviceName(d)),node("p","notice trouble",impact),
+    node("p","help","只会移除这个账号在 BaoGate 的登记和授权。主机、系统用户和其他账号均保留。"),
+    node("p","help","请另行从该用户的 authorized_keys 中删除下方对应的一行。已签发的证书可能继续有效至到期，现有 SSH 会话需单独结束。"),
+    accountTrust(account,false,true)];
+  showDrawer("移除登录账号",children,[cancel(back),
+    button("确认移除","danger",() => changeAccount(d,"remove",{account:account.id}))]);
 }
 
 function permissionSummary(d,direction) {
@@ -755,11 +932,26 @@ function permissionSummary(d,direction) {
     heading.append(edit);
   }
   section.append(heading);
+  if (enabled) section.append(node("p","help",out ? "下列授权仅适用于对方的默认账号。" : "下列授权仅适用于本机默认账号。"));
   if (!items.length) section.append(node("p","help",enabled ? "尚未授权任何设备。" : "此方向未开启。"));
   for (const peer of items) {
     const row = node("div","line peer-line");
-    row.append(identity(peer,true),status(peer));
+    row.append(identity(peer,true,out),status(peer));
     section.append(row);
+  }
+  if (out) {
+    const others = [];
+    for (const host of editing.index.values()) {
+      for (const account of host.accounts || []) {
+        if (account.clients.includes(d.id)) others.push(accountName(account.user,deviceName(host)));
+      }
+    }
+    if (others.length) {
+      const extra = node("div","extra-access");
+      extra.append(node("strong","","另有 " + others.length + " 个独立账号"),...others,
+        node("small","","在对应主机的“登录账号”中调整。"));
+      section.append(extra);
+    }
   }
   return section;
 }
@@ -794,7 +986,7 @@ function approval() {
     }
     children.push(item);
   }
-  children.push(node("p","help","访问权限默认留空。可现在选择已启用的设备，也可在批准后单独设置。"));
+  children.push(node("p","help","访问权限默认留空。以下授权只用于目标主机的默认账号，登录后拥有该系统账号的现有权限。"));
   const params = {};
   for (const direction of ["outgoing","incoming"]) {
     const out = direction === "outgoing";
@@ -848,7 +1040,7 @@ function roleEditor(back) {
   showDrawer("调整连接模式",children,[cancel(back),next]);
 }
 
-function peerPicker(direction,field,title,operation,subjects,exclude) {
+function peerPicker(direction,field,title,operation,subjects,exclude,accountClients) {
   const out = direction === "outgoing";
   const section = node("fieldset","peers");
   section.append(node("legend","",title));
@@ -858,10 +1050,10 @@ function peerPicker(direction,field,title,operation,subjects,exclude) {
     if (peer.id === exclude || peer.status !== "active" || !(out ? isHost(peer) : isClient(peer))) continue;
     const eligible = subjects.filter(d => d.id !== peer.id);
     if (!eligible.length) continue;
-    const current = eligible.filter(d => linked(d,peer,out)).length;
+    const current = accountClients ? Number(accountClients.includes(peer.id)) : eligible.filter(d => linked(d,peer,out)).length;
     if (operation === "remove" && !current) continue;
-    const item = identity(peer,true);
-    if (current) item.lastChild.append(node("small","coverage","已有授权 " + current + "/" + eligible.length));
+    const item = identity(peer,true,out);
+    if (current && !accountClients) item.lastChild.append(node("small","coverage","已有授权 " + current + "/" + eligible.length));
     const complete = current === eligible.length;
     const label = checked(field,peer.id,item,operation === "replace" && complete);
     const box = label.querySelector("input");
@@ -938,18 +1130,22 @@ function accessEditor(direction,back) {
   }
   holder.addEventListener("change",update);
   choose("add");
-  showDrawer(directions[direction],[groupTitle(subjects),tabs,tip,holder],[cancel(back),next]);
+  const scope = node("p","help login-scope","这里只调整默认 SSH 账号的访问权限，其他账号独立授权。");
+  if (direction === "incoming") {
+    for (const d of subjects) if (d.ssh_user) scope.append(accountName(d.ssh_user,deviceName(d)));
+  }
+  showDrawer(directions[direction],[groupTitle(subjects),scope,tabs,tip,holder],[cancel(back),next]);
 }
 
 function edgeList(title,edges,kind) {
   const block = node("section","changes " + kind);
   block.append(node("strong","",title + " " + edges.length + " 条"));
   const list = node("ol");
-  for (const [source,target] of edges) {
+  for (const [source,target,user] of edges) {
     const line = node("li");
-    const account = editing.index.get(target)?.ssh_user;
+    const account = user || editing.index.get(target)?.ssh_user;
     line.append(node("bdi","",reference(source)),node("span","arrow","→"),
-      node("bdi","",(account ? account + "@" : "") + reference(target)));
+      account ? accountName(account,reference(target)) : node("bdi","",reference(target)));
     list.append(line);
   }
   block.append(list);
@@ -958,9 +1154,9 @@ function edgeList(title,edges,kind) {
 
 function changes(request,data,back) {
   const {action,ids} = request;
-  const {added,removed,changed,confirmation} = data;
+  const {added,removed,changed,confirmation,account_removed:extraRemoved=[]} = data;
   const warning = ["reject","revoke"].includes(action) || request.operation === "replace" ||
-    request.mode === "off" || removed.length > 0;
+    request.mode === "off" || removed.length > 0 || extraRemoved.length > 0;
   const children = [groupTitle(editing.devices,"本次选择")];
   const details = node("dl","impact");
   if (action === "access") {
@@ -970,7 +1166,11 @@ function changes(request,data,back) {
     for (const d of editing.devices) row(details,deviceName(d),modes[d.mode] + " → " + modes[request.mode]);
   } else if (action === "approve") {
     if (editing.devices[0].attach_to) row(details,"合并到",reference(editing.devices[0].attach_to));
-    else for (const d of editing.devices) row(details,deviceName(d),modes[d.mode]);
+    else for (const d of editing.devices) {
+      const mode = node("span","",modes[d.mode]);
+      if (d.ssh_user) mode.append(accountName(d.ssh_user));
+      row(details,deviceName(d),mode);
+    }
   }
   row(details,"变动设备",changed.length + " 台");
   if (data.skipped_self) row(details,"已跳过自连接",data.skipped_self + " 条");
@@ -986,20 +1186,26 @@ function changes(request,data,back) {
   } else if (action === "reject") {
     children.push(node("p","notice trouble","所选申请将被拒绝，设备不会获得新权限。"));
   }
-  if (action === "revoke" || removed.length) {
+  if (action === "revoke" || removed.length || extraRemoved.length) {
     children.push(node("p","notice","已签发的证书仍可使用至到期。已经建立的 SSH 连接需另行结束。"));
   }
-  if (added.length || removed.length) {
+  if (added.length || removed.length || extraRemoved.length) {
     children.push(node("p","help","箭头从发起连接的设备指向被访问的设备。"));
+    if (added.length) {
+      const grantsRoot = added.some(([,id]) => editing.index.get(id)?.ssh_user === "root");
+      children.push(node("p",grantsRoot ? "notice trouble" : "help",
+        "登录后拥有对应系统账号的现有权限。" + (grantsRoot ? "其中 root 拥有系统最高权限。" : "")));
+    }
     if (removed.length) children.push(edgeList("移除访问",removed,"removed"));
+    if (extraRemoved.length) children.push(edgeList("移除其他账号授权",extraRemoved,"removed"));
     if (added.length) children.push(edgeList("新增访问",added,"added"));
   } else if (action === "approve") {
     children.push(node("p","help","这次审批不新增访问权限。"));
   }
   const apply = button("确认" + verbs[action],warning ? "danger" : "primary",() => {
-    submitBatch({...request,confirmation},false);
+    submitChange("batch",{...request,confirmation});
   });
-  const effective = Boolean(changed.length || added.length || removed.length);
+  const effective = Boolean(changed.length || added.length || removed.length || extraRemoved.length);
   if (!effective) {
     children.push(node("p","notice","没有需要更改的项目，请返回调整。"));
     apply.disabled = true;
@@ -1022,10 +1228,10 @@ function preview(action,params={},returnToEditor=true) {
   if (["targets","clients","peers"].some(key => params[key]?.length > 512)) {
     return note("detail-error","每个方向最多选择 512 台对端设备，请缩小范围。");
   }
-  submitBatch({revision:editing.revision,ids,action,...params,preview:true},returnToEditor);
+  submitChange("batch",{revision:editing.revision,ids,action,...params,preview:true},returnToEditor);
 }
 
-async function submitBatch(payload,returnToEditor) {
+async function submitChange(endpoint,payload,returnToEditor=false) {
   if (busy || !editing || !session.authenticated) return;
   const current = editing;
   const csrf = session.csrf;
@@ -1038,10 +1244,10 @@ async function submitBatch(payload,returnToEditor) {
   drawer.setAttribute("aria-busy","true");
   controls.forEach(control => { control.disabled = true; });
   try {
-    const result = await api("batch",payload);
+    const result = await api(endpoint,payload);
     if (!session.authenticated || session.csrf !== csrf || editing !== current) return;
     if (previewing) {
-      if (!result.confirmation || ![result.added,result.removed,result.changed].every(Array.isArray)) {
+      if (!result.confirmation || ![result.added,result.removed,result.changed,result.account_removed ?? []].every(Array.isArray)) {
         throw new Error("预览不完整，请关闭后刷新列表。");
       }
       const {preview:unused,...request} = payload;
@@ -1051,10 +1257,22 @@ async function submitBatch(payload,returnToEditor) {
     if (!result.ok) throw new Error("提交结果未确认，请关闭后刷新核对。");
     drawer.close();
     selectOnly([]);
-    toast(verbs[payload.action] + "成功，共处理 " + payload.ids.length + " 台设备");
+    const accountChange = endpoint === "accounts";
+    toast(accountChange ? actions["account_" + payload.action] + "成功" :
+      verbs[payload.action] + "成功，共处理 " + payload.ids.length + " 台设备");
     await sync();
     if (session.authenticated && session.csrf === csrf) {
-      const first = [...byId("rows").querySelectorAll("button")].find(b => b.dataset.id === payload.ids[0]);
+      if (accountChange && payload.action === "register" && !drawer.open) {
+        const host = state.devices.find(d => d.id === payload.target);
+        const account = host?.accounts?.find(a => a.user === payload.user);
+        if (account) {
+          begin([host]);
+          accountEditor(host,account,() => openDetails(host),true);
+          return;
+        }
+      }
+      const target = accountChange ? payload.target : payload.ids[0];
+      const first = [...byId("rows").querySelectorAll("button")].find(b => b.dataset.id === target);
       (first || byId("heading")).focus({preventScroll:true});
     }
   } catch (err) {

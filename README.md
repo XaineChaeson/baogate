@@ -23,13 +23,13 @@ On the client, as the local user who will initiate SSH sessions, run
 python3 client/baogate.py --server https://gate.example.org join --name laptop
 ```
 
-Approve the client in the dashboard. For a new server, review its SSH configuration and use a trusted Linux root console to run
+Approve the client in the dashboard. On the new Linux server, review the [SSH login requirements](client/README.md#enroll-an-existing-linux-ssh-login) and run the installer from the intended login
 
 ```sh
-python3 client/baogate.py --server https://gate.example.org join --name build-host --mode target --address 192.0.2.10
+sudo -H python3 client/baogate.py --server https://gate.example.org join --name build-host --mode target --address 192.0.2.10
 ```
 
-Compare the device and host fingerprints before granting the laptop access. Leave the target process running through approval or run `join` again locally. The target becomes available after the installer reports success. On the laptop, run
+The installer defaults to the verified original sudo user. Direct root enrollment selects `root`, which gives clients full control. Use `--user` to select another existing login. Check the login and both fingerprints before granting the laptop access. Leave the target process running through approval or run `sudo -H python3 client/baogate.py join` again locally. The target becomes available after the installer reports success. On the laptop, run
 
 ```sh
 python3 client/baogate.py list
@@ -39,11 +39,21 @@ python3 client/baogate.py go build-host uname -a
 
 A grant is directional. Approving a target does not confer any outbound permissions. Revocation stops new issuance through this gateway. Existing certificates and open sessions need separate handling.
 
+## Multiple logins on one machine
+
+Enroll a target once. A device grant covers its default login. In the dashboard, open the device and choose **登录账号 → 添加账号** to add an existing system user. Each additional login starts with no grants and has its own certificate principal.
+
+1. On the target, verify that the intended account has an independent home and an SSH authorization file used only for that user. Append the complete trust line from the dashboard to that file. Keep all other entries intact.
+2. In the account details, select which clients can use it. Confirm the access list and test from an authorized client with `python3 client/baogate.py doctor deploy@build-host`. Substitute the actual username and target.
+3. Use `go deploy@build-host` to choose that account. A client with only an additional grant must specify the login explicitly. A bare host name always requires the default grant.
+
+When removing a login, save its exact trust line, revoke it in the dashboard and remove that line on the target. The local account remains. On the initiating side, each OS user keeps a separate device identity and requires separate approval.
+
 ## Manage a fleet
 
 Select up to 100 devices in the dashboard. Review fingerprints before approving a group of requests. For active devices, choose who they can reach or who can reach them. Add keeps existing permissions, remove subtracts selected pairs, and replace sets the complete scope for active peers. Review the exact additions and removals, including the receiving SSH account, before confirming. The server commits the entire batch in one SQLite transaction. A changed directory, expired confirmation or failed operation requires a new preview. Each batch may change up to 5,000 directed grants.
 
-An active device can initiate, receive, do both or pause. Disabling a direction removes its grants, including grants awaiting installation. Re-enabling that direction starts with no restored permissions. Ordinary scope replacement leaves in-progress installations alone. Changing direction never grants sudo or selects a different Unix account.
+An active device can initiate, receive, do both or pause. Disabling a direction removes all grants in that direction, including additional accounts and grants awaiting installation. Re-enabling that direction starts with no restored permissions. Batch access edits apply to default logins. Scope replacement leaves in-progress installations and additional login grants alone.
 
 Initiating requires a registered device key. Receiving requires a verified SSH target with local trust. An imported Linux target can [request an initiating identity](client/README.md#request-client-access-from-an-imported-linux-target) without replacing its host record. Review this request individually. A public host key alone cannot prove possession of a machine. Use the current client on devices whose roles change.
 
@@ -51,7 +61,7 @@ Initiating requires a registered device key. Receiving requires a verified SSH t
 
 1. The device signs a single-use challenge and the requested operation. Windows prefers a TPM key. Other supported systems can use a local Ed25519 identity.
 2. The gateway checks the device and the selected target in SQLite. It authenticates to OpenBao with a signed JWT and a restricted, source-bound role. It requests a certificate for a fresh client public key, then revokes its signing session.
-3. The client verifies the certificate, principal and CA. It connects directly to the pinned SSH host using the ephemeral key. A new target trusts one principal in a dedicated, unprivileged local account.
+3. The client verifies the certificate, principal and CA. It connects directly to the pinned SSH host using the ephemeral key. The selected login retains its existing operating-system privileges.
 
 ## Development
 
