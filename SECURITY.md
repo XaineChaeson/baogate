@@ -14,7 +14,9 @@ BaoGate is for a private network with trusted infrastructure operators. Only exp
 
 ## Incident response
 
-Before bulk changes, verify both directions and the local account shown on each target. Inspect the removal list when replacing a scope or disabling a direction. Each preview expires in five minutes and is bound to the authenticated session, submitted operation and directory snapshot. An imported host attachment requires separate approval. Compare the new device fingerprint on the intended machine through a trusted channel, since someone else could copy its public SSH host key.
+Before bulk changes, verify both directions and the local account shown on each target. Inspect the removal list when replacing a scope or disabling a direction. Each preview expires in five minutes and is bound to the authenticated session, submitted operation and directory snapshot. Keep imported host attachments in a separate batch. Compare both fingerprints for every request through a trusted channel, since someone else could copy a public SSH host key.
+
+Pausing blocks new issuance and keeps the access lists. Resume uses the remaining grants and never restores a deleted grant from a snapshot. Revoke lost devices. Installing the SSH capability on a client-mode device adds trust locally even while the gateway blocks incoming grants. Check the approved account and host fingerprint before installation.
 
 Revoke a lost device or remove its grants in the dashboard. Check recent issuance events and the independent OpenBao audit trail. Revocation stops future requests through BaoGate. A previously issued SSH certificate remains valid until its short expiry. Disconnect live sessions at the affected hosts if necessary. Disable independent credentials and legacy access paths separately.
 

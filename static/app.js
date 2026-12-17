@@ -23,7 +23,7 @@ const icons = {
   alert: "M11 4 2 19a1 1 0 0 0 1 1.5h18a1 1 0 0 0 1-1.5L13 4a1.2 1.2 0 0 0-2 0M12 10v4m0 3h.01"
 };
 const modes = {both: "双向", client: "仅发起", target: "仅接收", off: "已暂停"};
-const modeHelp = {both:"可发起连接，也可被访问", client:"只可发起连接", target:"只可被访问", off:"停止两个方向的访问"};
+const modeHelp = {both:"可发起连接，也可被访问", client:"只可发起连接", target:"只可被访问", off:"暂停两个方向，保留全部授权",resume:"每台设备恢复到暂停前的模式"};
 const operations = {add:"添加", remove:"移除", replace:"替换"};
 const directions = {outgoing:"可以访问谁", incoming:"允许谁访问"};
 const verbs = {role:"调整模式", access:"调整权限", approve:"批准接入", reject:"拒绝申请", revoke:"撤销设备"};
@@ -40,7 +40,10 @@ const drawer = byId("drawer");
 const label = (map, key, fallback) => Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback;
 const isClient = d => ["client", "both"].includes(d.mode);
 const isHost = d => ["target", "both"].includes(d.mode);
-const canSelect = d => !d.attach_to && ["pending", "active", "installing"].includes(d.status);
+const canSelect = d => ["pending", "active", "installing"].includes(d.status);
+const isPaused = d => d?.status === "active" && d.mode === "off";
+const sameType = (a,b) => a.status === b.status && a.mode === b.mode &&
+  a.can_initiate === b.can_initiate && a.can_receive === b.can_receive && !!a.attach_to === !!b.attach_to;
 const maxBatch = 100;
 let editing = null;
 let busy = false;
@@ -356,16 +359,23 @@ function identity(d, small = false, showAccount = true) {
     if (d.accounts?.length && !small) meta.append(" +" + d.accounts.length);
   }
   if (meta.textContent) text.append(meta);
-  if (d.attach_to) text.append(node("small","attach","增加发起权限 · 单独审批"));
+  if (d.attach_to) text.append(node("small","attach","补登记发起身份"));
   group.append(glyph, text);
   return group;
 }
 
-function status(d) {
-  const paused = d.status === "active" && d.mode === "off";
-  const el = node("span", "state", paused ? "已登记" : label(statuses, d.status, "未知"));
+function status(d,peer=false) {
+  const paused = isPaused(d);
+  const el = node("span", "state", paused ? (peer ? "已暂停" : "已登记") : label(statuses, d.status, "未知"));
   el.dataset.status = paused ? "off" : d.status;
   return el;
+}
+
+function capability(d) {
+  if (d.can_initiate && d.can_receive) return "发起、接收";
+  if (d.can_initiate) return "发起";
+  if (d.can_receive) return "接收";
+  return "未登记";
 }
 
 function matches(d, filter) {
@@ -423,7 +433,7 @@ function renderDevices() {
     const choice = checked("selected",d.id,node("span"),state.picked.has(d.id));
     const box = choice.querySelector("input");
     box.disabled = !canSelect(d);
-    if (d.attach_to) choice.title = "增加发起权限需单独审批";
+    if (d.attach_to) choice.title = "仅可与其他补登记申请一起审批";
     box.setAttribute("aria-label","选择 " + deviceName(d));
     box.addEventListener("change",() => {
       if (box.checked) state.picked.add(d.id);
@@ -434,8 +444,11 @@ function renderDevices() {
     const name = node("th");
     name.scope = "row";
     name.append(identity(d));
-    const role = node("td", "role", label(modes, d.mode, "未知"));
-    role.title = label(modeHelp,d.mode,"");
+    const role = node("td", "role", d.attach_to ? "补登记" : label(modes, d.mode, "未知"));
+    if (!d.attach_to && ["active","installing","pending"].includes(d.status)) {
+      role.append(node("small","capability","能力 · " + capability(d)));
+      role.title = label(modeHelp,d.mode,"");
+    }
     const addr = node("td","addr",address(d) || "—");
     addr.title = address(d);
     const current = node("td","current");
@@ -599,10 +612,11 @@ function refreshSelection() {
   byId("toast").textContent = "";
   byId("picked-count").textContent = "已选 " + count + " 台";
   const first = chosen[0];
-  const same = d => d.status === first.status && d.mode === first.mode;
+  const same = d => sameType(first,d);
   const similar = byId("similar");
   similar.hidden = !chosen.every(same) || !state.visible.some(d => same(d) && !state.picked.has(d.id));
   const pending = chosen.filter(d => d.status === "pending");
+  const attachments = pending.filter(d => d.attach_to);
   const live = chosen.filter(d => d.status === "active");
   const installing = chosen.filter(d => d.status === "installing");
   const option = (name, action, cls="") => tools.append(button(name,cls,() => openBatch(chosen,action)));
@@ -612,9 +626,12 @@ function refreshSelection() {
     for (const group of [pending,live,installing]) {
       if (group.length) tools.append(button("只选" + statuses[group[0].status] + " " + group.length,"",() => selectOnly(group)));
     }
+  } else if (attachments.length && attachments.length !== count) {
+    tools.append(button("只选补登记 " + attachments.length,"",() => selectOnly(attachments)),
+      button("只选普通申请 " + (pending.length - attachments.length),"",() => selectOnly(pending.filter(d => !d.attach_to))));
   } else if (pending.length) {
     option("拒绝申请","reject","danger-quiet");
-    option("审批接入","approve","primary");
+    option(attachments.length ? "审批补登记" : "审批接入","approve","primary");
   } else {
     option("撤销设备","revoke","danger-quiet");
     if (live.length) {
@@ -629,7 +646,7 @@ byId("check-all").addEventListener("change",e => selectOnly(e.target.checked ? s
 byId("unselect").addEventListener("click",() => selectOnly([]));
 byId("similar").addEventListener("click",() => {
   const [first] = chosenDevices();
-  if (first) selectOnly(state.visible.filter(d => d.status === first.status && d.mode === first.mode));
+  if (first) selectOnly(state.visible.filter(d => sameType(first,d)));
 });
 
 function hero(d) {
@@ -640,7 +657,11 @@ function hero(d) {
 
 function deviceInfo(d) {
   const info = node("dl");
-  row(info,"连接模式",label(modeHelp,d.mode,"未知"));
+  if (!d.attach_to) {
+    row(info,d.status === "pending" ? "申请模式" : "当前模式",label(modeHelp,d.mode,"未知"));
+    row(info,"登记能力",capability(d));
+    if (isPaused(d)) row(info,"暂停前模式",label(modes,d.resume_mode,"未记录"));
+  }
   row(info,"SSH 地址",address(d));
   if (sshUser(d)) row(info,"默认 SSH 账号",accountName(sshUser(d)));
   row(info,"登记时间",dateTime(d.created));
@@ -699,15 +720,46 @@ function groupTitle(devices, prefix="已选") {
   return list;
 }
 
-function attachmentHelp(devices) {
-  const old = devices.filter(d => d.imported && !d.fingerprint);
-  if (!old.length) return [];
-  const intro = node("p","notice","导入的主机还没有发起连接所需的设备密钥。请在对应 Linux 主机上运行以下命令，再由管理员核对申请指纹并批准合并。");
-  const commands = old.map(d => {
-    const name = deviceName(d).replaceAll("'","'\\''");
-    return printKey(deviceName(d),"python3 -B client/baogate.py --server " + location.origin + " join --attach '" + name + "'");
-  });
-  return [intro,...commands];
+function missingCapabilities(d,mode="both") {
+  const reasons = [];
+  if (isClient({mode}) && !d.can_initiate) reasons.push("缺少发起密钥");
+  if (isHost({mode}) && !d.can_receive) reasons.push("缺少 SSH 主机信息");
+  return reasons.join("、");
+}
+
+function capabilityHelp(devices) {
+  const limited = devices.filter(d => missingCapabilities(d));
+  if (!limited.length) return [];
+  const box = node("section","ability-help");
+  box.append(node("strong","","尚需登记的能力"));
+  for (const d of limited) {
+    const row = node("div","line");
+    row.append(node("bdi","",deviceName(d)),node("span","",missingCapabilities(d)));
+    box.append(row);
+  }
+  const instructions = node("details","enroll-steps");
+  instructions.append(node("summary","","查看补登记步骤"));
+  const old = limited.filter(d => !d.can_initiate && d.imported && !d.fingerprint);
+  if (old.length) {
+    instructions.append(node("p","help","在对应的 Linux 主机上分别运行下方命令。回到待审批列表，逐台核对设备和 SSH 主机指纹，再批准补登记。合并后原模式和授权不变，按需另行调整模式。"));
+    for (const d of old) {
+      const name = deviceName(d).replaceAll("'","'\\''");
+      const pending = [...editing.index.values()].some(p => p.status === "pending" && p.attach_to === d.id);
+      if (pending) instructions.append(node("p","notice",deviceName(d) + " 已提交申请，请直接审批，无需再次运行。"));
+      instructions.append(printKey(deviceName(d),"python3 -B client/baogate.py --server " + location.origin +
+        " join --attach '" + name + "'"));
+    }
+  }
+  if (limited.some(d => !d.can_initiate && !old.includes(d))) {
+    instructions.append(node("p","help","发起连接需要本机持有已登记的设备密钥。请在设备上核对接入工具的运行用户、原有密钥和登记状态。管理页无法代替本机生成身份。"));
+  }
+  if (limited.some(d => !d.can_receive)) {
+    instructions.append(node("p","help","接收入站连接需要受支持的 Linux 主机、运行中的 SSH 服务、可达地址和 SSH 主机公钥。原设备仅登记了发起身份时，先在本机核对这些条件。管理页不能远程安装 SSH 或直接开启入站。"));
+    instructions.append(node("p","help","以下命令仅适用于首次接入的新 Linux 主机。将 <可达 IP> 替换为实际地址，一次登记发起和接收能力，初始仅接收。已有设备请勿重复申请。"),
+      printKey("新 Linux 主机首次登记","sudo -H python3 client/baogate.py --server " + location.origin + " join --address <可达 IP>"));
+  }
+  box.append(instructions);
+  return [box];
 }
 
 function begin(devices) {
@@ -733,15 +785,15 @@ function openDetails(d) {
   if (d.status === "pending") return approval();
   const active = d.status === "active";
   const children = [hero(d),deviceInfo(d)];
-  if (d.status === "installing") children.push(node("p","notice","等待设备安装 SSH 信任并报告完成。启用后请另行测试实际连接。"));
+  if (d.status === "installing") children.push(node("p","notice","等待设备安装 SSH 信任并报告完成。安装成功后才能调整连接模式，请另行测试实际连接。"));
+  if (isPaused(d)) children.push(node("p","notice","暂停期间不签发新证书。以下授权仍保留，恢复后可按原模式使用。"));
   if (active) {
     const edit = button("调整模式","",() => roleEditor(backToCurrent()));
-    children.push(edit);
+    children.push(edit,...capabilityHelp([d]));
   }
   if (active || d.status === "installing") {
     if (d.ssh_user) children.push(accountList(d));
     children.push(permissionSummary(d,"outgoing"),permissionSummary(d,"incoming"));
-    if (active) children.push(...attachmentHelp([d]));
   }
   children.push(keys(d));
   const controls = [];
@@ -874,7 +926,7 @@ function accountEditor(d,account,back,created=false) {
   const current = new Set(account.clients);
   const unavailable = account.clients.filter(id => {
     const peer = editing.index.get(id);
-    return !peer || !isClient(peer) || peer.status !== "active" || peer.id === d.id;
+    return !peer || !(isClient(peer) || isPaused(peer)) || peer.status !== "active" || peer.id === d.id;
   });
   function update() {
     const selected = new Set(picker.selected());
@@ -892,7 +944,7 @@ function accountEditor(d,account,back,created=false) {
         node("p","help","移除后停止签发新证书，现有证书和已建立的连接仍可能有效。"));
     }
     if (added.length || removed.length) {
-      effect.append(node("p","help","保存后仅 " + selected.size + " 台设备可使用 " + account.user + "。其他账号不变。"));
+      effect.append(node("p","help","保存后 " + selected.size + " 台设备保留 " + account.user + " 的授权。其他账号不变。"));
     }
     save.textContent = save.disabled ? "保存权限" : "保存权限（" +
       [added.length ? "+" + added.length : "",removed.length ? "−" + removed.length : ""].filter(Boolean).join(" / ") + "）";
@@ -936,7 +988,7 @@ function permissionSummary(d,direction) {
   if (!items.length) section.append(node("p","help",enabled ? "尚未授权任何设备。" : "此方向未开启。"));
   for (const peer of items) {
     const row = node("div","line peer-line");
-    row.append(identity(peer,true,out),status(peer));
+    row.append(identity(peer,true,out),status(peer,true));
     section.append(row);
   }
   if (out) {
@@ -960,9 +1012,9 @@ function approval() {
   const devices = editing.devices;
   const attach = devices[0].attach_to;
   const single = devices.length === 1;
-  const heading = attach ? "增加发起连接权限" : (single ? "审批设备接入" : "审批 " + devices.length + " 台设备");
+  const heading = attach ? "审批补登记 · " + devices.length + " 台" : (single ? "审批设备接入" : "审批 " + devices.length + " 台设备");
   const explanation = attach ?
-    "批准后，申请将合并到已登记主机“" + reference(attach) + "”。请在这台主机上核对设备公钥指纹和 SSH 主机指纹。" :
+    "逐台核对发起设备公钥和已有主机的 SSH 指纹。批准后只合并发起身份，保留原模式和授权，不自动开通访问。" :
     "请逐台核对设备本机显示的指纹。名称和地址不足以证明身份。";
   const children = [node("p","notice",explanation)];
   const checks = [];
@@ -970,14 +1022,22 @@ function approval() {
   for (const d of devices) {
     const item = node("section","review-device");
     item.append(hero(d));
-    if (single) item.append(deviceInfo(d));
+    if (attach) {
+      const host = editing.index.get(d.attach_to);
+      item.append(node("p","help","合并到已登记主机 " + reference(d.attach_to) +
+        (host ? " · " + address(host) + " · 当前" + modes[host.mode] : "")));
+    } else if (single) item.append(deviceInfo(d));
     else item.append(node("p","help",[modes[d.mode],address(d)].filter(Boolean).join(" · ")));
+    if (!attach && d.mode === "client" && d.host_fingerprint) {
+      item.append(node("p","notice","同时登记 SSH 主机信息，初始仅发起。安装 SSH 信任成功后才能启用入站访问。"));
+    }
     item.append(keys(d));
-    if (!d.fingerprint || ((isHost(d) || attach) && !d.host_fingerprint)) {
+    if (!d.fingerprint || ((isHost(d) || attach || d.can_receive) && !d.host_fingerprint)) {
       item.append(node("p","notice trouble","缺少指纹，无法安全批准。请重新提交申请。"));
       missing = true;
     } else {
-      const confirm = checked("checked",d.id,node("span","","我已核对这台设备的指纹"));
+      const confirm = checked("checked",d.id,node("span","",d.host_fingerprint ?
+        "我已核对设备公钥和 SSH 主机指纹" : "我已核对这台设备的指纹"));
       confirm.classList.add("consent");
       const input = confirm.querySelector("input");
       input.setAttribute("aria-label","我已核对 " + deviceName(d) + " 的指纹");
@@ -986,9 +1046,9 @@ function approval() {
     }
     children.push(item);
   }
-  children.push(node("p","help","访问权限默认留空。以下授权只用于目标主机的默认账号，登录后拥有该系统账号的现有权限。"));
+  if (!attach) children.push(node("p","help","访问权限默认留空。以下授权只用于目标主机的默认账号，登录后拥有该系统账号的现有权限。"));
   const params = {};
-  for (const direction of ["outgoing","incoming"]) {
+  for (const direction of attach ? [] : ["outgoing","incoming"]) {
     const out = direction === "outgoing";
     const affected = devices.filter(out ? isClient : isHost);
     if (!affected.length) continue;
@@ -1008,35 +1068,72 @@ function approval() {
   showDrawer(heading,children,[button("拒绝申请","danger-quiet",() => preview("reject")),next]);
 }
 
-function roleEditor(back) {
-  const devices = editing.devices;
-  const same = devices.every(d => d.mode === devices[0].mode);
-  const enabled = devices.every(d => d.can_initiate);
-  const reachable = devices.every(d => d.can_receive);
+function modeBlocked(d,key) {
+  if (key !== "resume") return missingCapabilities(d,key);
+  if (!isPaused(d)) return "当前未暂停";
+  if (!["client","target","both"].includes(d.resume_mode)) return "未记录暂停前模式";
+  return missingCapabilities(d,d.resume_mode);
+}
+
+function roleEditor(back, devices=editing.devices, preferred=null) {
+  const first = devices[0];
+  const same = devices.every(d => d.mode === first.mode);
+  const omitted = editing.devices.filter(d => !devices.includes(d));
   const choices = node("fieldset","modes");
   choices.append(node("legend","","调整后的连接模式"));
-  const children = [groupTitle(devices),choices,
-    node("p","help","关闭一个方向会删除该方向的已有授权。恢复模式后需要重新授权。")];
-  let mode = null;
-  const next = button("预览调整","primary",() => preview("role",{mode}));
-  next.disabled = true;
-  for (const [key,title] of Object.entries(modes)) {
+  const children = [groupTitle(devices,omitted.length ? "本次仅调整" : "已选")];
+  if (omitted.length) {
+    const skipped = groupTitle(omitted,"本次跳过");
+    skipped.append(button("恢复全部选择","subtle",() => roleEditor(back)));
+    children.push(skipped);
+  }
+  const overview = node("div","mode-overview");
+  for (const d of devices) {
+    const row = node("div","line");
+    row.append(node("bdi","",deviceName(d)),node("span","",modes[d.mode] +
+      (isPaused(d) && d.resume_mode ? "（原" + modes[d.resume_mode] + "）" : "") + " · 能力 " + capability(d)));
+    overview.append(row);
+  }
+  children.push(overview,...capabilityHelp(devices),choices);
+  const feedback = node("p","help mode-feedback");
+  children.push(feedback);
+  let mode = preferred || (same ? first.mode : null);
+  const next = button("预览调整","primary",() => preview("role",{mode},true,devices));
+  function select(key) {
+    mode = key;
+    const unchanged = devices.every(d => d.mode === key);
+    next.disabled = !key || unchanged || devices.some(d => modeBlocked(d,key));
+    feedback.textContent = !key ? "请选择一个连接模式。" : unchanged ? "当前模式未改变，请选择其他模式后预览。" :
+      key === "off" ? "暂停只停止新证书签发，保留所有授权和暂停前的模式。" :
+      key === "resume" ? "将按每台设备暂停前的模式恢复，保留的授权可重新使用。" :
+      "改为仅发起或仅接收时，会移除关闭方向的授权，包括额外账号。请在预览中核对变更。";
+  }
+  const modesToShow = devices.some(isPaused) ? {resume:"恢复原模式",...modes} : modes;
+  for (const [key,title] of Object.entries(modesToShow)) {
+    const blocked = devices.filter(d => modeBlocked(d,key));
+    const eligible = devices.filter(d => !modeBlocked(d,key));
     const line = node("span");
-    line.append(node("strong","",title),node("small","",modeHelp[key]));
-    const option = checked("mode",key,line,same && devices[0].mode === key);
+    line.append(node("strong","",key === "off" ? "暂停连接" : title),node("small","",modeHelp[key]));
+    const option = checked("mode",key,line,mode === key);
     const input = option.querySelector("input");
     input.type = "radio";
-    input.disabled = (isClient({mode:key}) && !enabled) || (isHost({mode:key}) && !reachable);
-    input.addEventListener("change",() => {
-      mode = key;
-      next.disabled = same && devices[0].mode === key;
-    });
+    input.disabled = blocked.length > 0;
+    input.addEventListener("change",() => select(key));
     choices.append(option);
+    if (blocked.length) {
+      const reason = node("div","restricted");
+      const names = blocked.map(d => deviceName(d) + "（" + modeBlocked(d,key) + "）").join("、");
+      reason.append(node("p","help",eligible.length ? "将跳过 " + names : "不可选 · " + names));
+      if (eligible.some(d => d.mode !== key)) {
+        const narrow = button("仅选择符合条件的 " + eligible.length + " 台","subtle",() => roleEditor(back,eligible,key));
+        narrow.title = "仅对符合条件的设备选择“" + title + "”";
+        narrow.dataset.mode = key;
+        reason.append(narrow);
+      } else if (eligible.length) reason.append(node("p","help","其余设备已是此模式。"));
+      choices.append(reason);
+    }
   }
-  if (!enabled || !reachable) {
-    const hint = !reachable ? "部分设备未登记 SSH 主机信息，暂时无法被访问。" : "部分设备没有发起连接所需的密钥。";
-    children.push(node("p","help",hint),...attachmentHelp(devices));
-  }
+  select(mode);
   showDrawer("调整连接模式",children,[cancel(back),next]);
 }
 
@@ -1046,19 +1143,30 @@ function peerPicker(direction,field,title,operation,subjects,exclude,accountClie
   section.append(node("legend","",title));
   const list = node("div","check-list");
   const entries = [];
+  const preserved = [];
   for (const peer of editing.index.values()) {
-    if (peer.id === exclude || peer.status !== "active" || !(out ? isHost(peer) : isClient(peer))) continue;
+    if (peer.id === exclude || peer.status !== "active") continue;
     const eligible = subjects.filter(d => d.id !== peer.id);
     if (!eligible.length) continue;
     const current = accountClients ? Number(accountClients.includes(peer.id)) : eligible.filter(d => linked(d,peer,out)).length;
+    const paused = isPaused(peer);
+    if (paused) {
+      if (!current) continue;
+      if (!accountClients && operation !== "remove") {
+        if (operation === "replace") preserved.push(peer);
+        continue;
+      }
+    } else if (!(out ? isHost(peer) : isClient(peer))) continue;
     if (operation === "remove" && !current) continue;
     const item = identity(peer,true,out);
+    if (paused) item.lastChild.append(node("small","paused-note",accountClients ?
+      "已暂停 · 保留授权，取消勾选可移除" : "已暂停 · 可移除保留的授权"));
     if (current && !accountClients) item.lastChild.append(node("small","coverage","已有授权 " + current + "/" + eligible.length));
     const complete = current === eligible.length;
     const label = checked(field,peer.id,item,operation === "replace" && complete);
     const box = label.querySelector("input");
     box.disabled = operation === "add" && complete;
-    entries.push({peer,label,box});
+    entries.push({peer,label,box,paused});
     list.append(label);
   }
   const selected = () => entries.filter(e => e.box.checked).map(e => e.peer.id);
@@ -1072,14 +1180,15 @@ function peerPicker(direction,field,title,operation,subjects,exclude,accountClie
   search.placeholder = "搜索对端设备";
   search.setAttribute("aria-label",title + "，搜索对端设备");
   function visible() {
-    return entries.filter(e => !e.label.hidden && !e.box.disabled);
+    return entries.filter(e => !e.label.hidden && !e.box.disabled && !(accountClients && e.paused));
   }
   function update() {
     const available = visible();
     const hidden = entries.filter(e => e.label.hidden && e.box.checked).length;
     count.textContent = "已选 " + selected().length + " 台" + (hidden ? "，其中隐藏 " + hidden + " 台" : "");
     toggle.disabled = !available.length;
-    toggle.textContent = available.length && available.every(e => e.box.checked) ? "清除当前选择" : "全选当前结果";
+    const scope = accountClients && entries.some(e => e.paused) ? "未暂停设备" : "当前结果";
+    toggle.textContent = available.length && available.every(e => e.box.checked) ? "取消勾选" + scope : "全选" + scope;
   }
   toggle.addEventListener("click",() => {
     const rows = visible();
@@ -1095,6 +1204,8 @@ function peerPicker(direction,field,title,operation,subjects,exclude,accountClie
   if (entries.length > 5) section.append(search);
   if (entries.length) section.append(line,list);
   else section.append(node("p","help",operation === "remove" ? "没有可移除的有效授权。" : "没有符合条件的已启用设备。"));
+  if (preserved.length) section.append(node("p","help preserved","保留暂停设备的授权 · " +
+    preserved.map(deviceName).join("、") + "。如需撤权，请切换到“移除”。"));
   update();
   return {section,selected};
 }
@@ -1116,8 +1227,8 @@ function accessEditor(direction,back) {
     tip.className = op === "replace" ? "notice" : "help";
     tip.textContent = {
       add:"增加选中的访问关系，保留原有授权。",
-      remove:"只移除勾选的访问关系。安装中的授权会保留。",
-      replace:"仅保留勾选的已启用设备。默认选中所有适用设备共有的授权。空选会清空此方向的有效授权，安装中的授权会保留。"
+      remove:"只移除勾选的访问关系，包括明确勾选的暂停设备。安装中的授权会保留。",
+      replace:"只替换当前可用的设备。默认选中所有适用设备共有的授权，空选会清空此方向的有效授权。暂停和安装中的授权会保留。"
     }[op];
     picker = peerPicker(direction,"peers",direction === "outgoing" ? "选择可访问的设备" : "选择允许访问的设备",op,subjects);
     holder.replaceChildren(picker.section);
@@ -1156,17 +1267,33 @@ function changes(request,data,back) {
   const {action,ids} = request;
   const {added,removed,changed,confirmation,account_removed:extraRemoved=[]} = data;
   const warning = ["reject","revoke"].includes(action) || request.operation === "replace" ||
-    request.mode === "off" || removed.length > 0 || extraRemoved.length > 0;
-  const children = [groupTitle(editing.devices,"本次选择")];
+    removed.length > 0 || extraRemoved.length > 0;
+  const subjects = editing.devices.filter(d => ids.includes(d.id));
+  const skipped = editing.devices.filter(d => !ids.includes(d.id));
+  const children = [groupTitle(subjects,"本次选择")];
+  if (skipped.length) children.push(groupTitle(skipped,"本次跳过"));
   const details = node("dl","impact");
   if (action === "access") {
     row(details,"调整方向",directions[request.direction]);
     row(details,"操作",operations[request.operation]);
   } else if (action === "role") {
-    for (const d of editing.devices) row(details,deviceName(d),modes[d.mode] + " → " + modes[request.mode]);
+    for (const d of subjects) {
+      const mode = data.modes?.[d.id] || (request.mode === "resume" ? d.resume_mode : request.mode);
+      if (!Object.hasOwn(modes,mode)) throw new Error("预览缺少设备的最终模式，请关闭后刷新列表。");
+      row(details,deviceName(d),modes[d.mode] + " → " + modes[mode]);
+    }
+    if (request.mode === "off") {
+      children.push(node("p","notice","暂停后停止新证书签发，保留全部授权。已签发的证书和现有连接可能继续有效。"));
+    } else if (request.mode === "resume") {
+      children.push(node("p","help","按每台设备暂停前的模式恢复，保留的授权将重新生效。"));
+    } else if (removed.length || extraRemoved.length) {
+      children.push(node("p","notice","关闭的连接方向会删除下方所列授权。以后重新开启时需要重新授权。"));
+    }
   } else if (action === "approve") {
-    if (editing.devices[0].attach_to) row(details,"合并到",reference(editing.devices[0].attach_to));
-    else for (const d of editing.devices) {
+    if (subjects[0].attach_to) {
+      children.push(node("p","help","只合并设备身份，各主机的原有模式与授权保持不变。"));
+      for (const d of subjects) row(details,deviceName(d),"合并到 " + reference(d.attach_to));
+    } else for (const d of subjects) {
       const mode = node("span","",modes[d.mode]);
       if (d.ssh_user) mode.append(accountName(d.ssh_user));
       row(details,deviceName(d),mode);
@@ -1220,11 +1347,14 @@ function changes(request,data,back) {
   showDrawer("预览" + verbs[action],children,[cancel(back),apply]);
 }
 
-function preview(action,params={},returnToEditor=true) {
+function preview(action,params={},returnToEditor=true,subjects=editing?.devices) {
   if (busy || !editing) return;
-  const ids = editing.devices.map(d => d.id);
+  const ids = subjects.map(d => d.id);
   if (!editing.revision) return note("detail-error","缺少设备版本，请关闭后刷新列表。");
   if (ids.length > maxBatch || !ids.length) return note("detail-error","每次可操作 1 到 100 台设备。");
+  if (action === "approve" && subjects.some(d => !!d.attach_to !== !!subjects[0].attach_to)) {
+    return note("detail-error","补登记与普通申请需要分开审批。");
+  }
   if (["targets","clients","peers"].some(key => params[key]?.length > 512)) {
     return note("detail-error","每个方向最多选择 512 台对端设备，请缩小范围。");
   }

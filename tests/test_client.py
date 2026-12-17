@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 spec = importlib.util.spec_from_file_location("baogate_client", Path(__file__).resolve().parents[1] / "client" / "baogate.py")
 b = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(b)
+post_once = b.post
 
 SSHD = """authorizedkeysfile .ssh/authorized_keys
 trustedusercakeys none
@@ -392,6 +393,7 @@ class Tests(unittest.TestCase):
                     b.enrollment_account("root")
 
     def test_existing_account_join_and_immutable_user(self):
+        self.setup_patch(b.platform, "system", return_value="Linux")
         account = {"user": "DevUser", "uid": 1001, "home": "/home/DevUser"}
         self.setup_patch(b, "enrollment_account", return_value=account)
         self.setup_patch(b, "local_host_key", return_value=key())
@@ -413,6 +415,90 @@ class Tests(unittest.TestCase):
                 b.main(["join", "--user", "root"])
             with self.assertRaises(b.Error):
                 b.validate_status(saved, dict(reply, user="root"))
+
+    def test_linux_full_registration_and_initial_role(self):
+        self.setup_patch(b.platform, "system", return_value="Linux")
+        host, device = key(), key()
+        self.setup_patch(b, "enrollment_account", return_value=dict(user="Alice", uid=1001, home="/home/Alice"))
+        self.setup_patch(b, "local_host_key", return_value=host)
+        self.setup_patch(b, "identity", return_value=dict(backend="file", key=device, handle="unused"))
+        install = self.setup_patch(b, "target_account")
+        self.setup_patch(b, "request")
+        base = ["join", "--name", "node", "--address", "192.0.2.11", "--wait", "0"]
+        with patch.dict(b.os.environ, BAOGATE_URL="https://test.invalid"):
+            for flag, role in (([], "target"), (["--mode", "both"], "both"), (["--mode", "client"], "client")):
+                reply = dict(id="d"*32, name="node", mode=role, role=role, fingerprint=b.fingerprint(device))
+                trust = dict(user="Alice", principal="baogate-" + reply["id"], ca=key())
+                b.request.side_effect = [dict(reply, status="pending"), dict(reply, status="installing", trust=trust),
+                                         dict(reply, status="active")]
+                self.assertEqual(b.main(base + flag), 2)
+                expected = dict(op="join", name="node", mode=role, platform="Linux", user="Alice",
+                                host_key=host, address="192.0.2.11", port=22)
+                self.assertEqual(b.request.call_args.args[1], expected)
+                self.assertEqual(b.main(["join", "--wait", "0"]), 0)
+                self.assertEqual(b.request.call_args_list[-2].args[1], expected)
+                self.assertEqual(b.request.call_args.args[1], {"op": "installed"})
+                install.assert_called_once()
+                self.assertEqual(install.call_args.args[2], trust)
+                install.reset_mock()
+                self.path.unlink()
+
+    def test_client_only_is_not_an_ssh_enrollment(self):
+        self.setup_patch(b.platform, "system", return_value="Linux")
+        self.setup_patch(b, "enrollment_account", side_effect=AssertionError("No account handling"))
+        self.setup_patch(b, "local_host_key", side_effect=AssertionError("No host key access"))
+        self.setup_patch(b, "target_account", side_effect=AssertionError("No installation"))
+        device = key()
+        self.setup_patch(b, "identity", return_value=dict(backend="file", key=device, handle="unused"))
+        reply = dict(id="c"*32, name="node", mode="client", role="client", fingerprint=b.fingerprint(device))
+        self.setup_patch(b, "request", return_value=dict(reply, status="active"))
+        with patch.dict(b.os.environ, BAOGATE_URL="https://test.invalid"):
+            self.assertEqual(b.main(["join", "--name", "node", "--wait", "0"]), 0)
+            self.assertIn("Client only", sys.stdout.getvalue())
+            self.assertIn("--address HOST_IP", sys.stdout.getvalue())
+            self.assertEqual(b.request.call_args.args[1], dict(op="join", name="node", mode="client", platform="Linux"))
+            original = self.path.read_bytes()
+            with self.assertRaisesRegex(b.Error, "existing identity"):
+                b.main(["join", "--address", "192.0.2.12"])
+            self.assertEqual(original, self.path.read_bytes())
+            b.request.return_value = dict(reply, status="installing")
+            with self.assertRaisesRegex(b.Error, "not enabled"):
+                b.main(["join", "--wait", "0"])
+            self.path.unlink()
+            b.platform.system.return_value = "Windows"
+            with self.assertRaisesRegex(b.Error, "Only Linux"):
+                b.main(["join", "--name", "node", "--address", "192.0.2.12"])
+            self.assertFalse(self.path.exists())
+            b.identity.assert_called_once()
+
+    def test_attached_device_preserves_inbound_or_paused_role(self):
+        device = key()
+        config = dict(id="f"*32, key=device, backend="file", server="https://test.invalid",
+                      join=dict(op="join", name="imported", mode="client", platform="Linux", attach_host_key=key()))
+        b.save(self.path, config, initial=True)
+        request = self.setup_patch(b, "request")
+        with patch.dict(b.os.environ, BAOGATE_URL=config["server"]):
+            for role in ("off", "target"):
+                request.return_value = dict(id=config["id"], name="imported", mode="client", role=role,
+                                            status="active", fingerprint=b.fingerprint(device))
+                self.assertEqual(b.main(["status"]), 0)
+                self.assertIn("Attachment keeps the existing role", sys.stdout.getvalue())
+                with self.assertRaisesRegex(b.Error, "cannot initiate"):
+                    b.main(["list"])
+
+    def test_non_json_gateway_failures_are_redacted_and_never_retried(self):
+        with patch.object(b.ssl, "create_default_context"), patch.object(b.http.client, "HTTPSConnection") as conn:
+            for status, content in ((502, b"<html>private-debug</html>"), (403, b"private-debug"),
+                                    (200, b"private-debug"), (200, b"\xff\xfe")):
+                conn.reset_mock()
+                response = conn.return_value.getresponse.return_value
+                response.status = status
+                response.read.return_value = content
+                with self.assertRaisesRegex(b.Error, "HTTP %d" % status) as exc:
+                    post_once("https://test.invalid", "challenge", {})
+                self.assertNotIn("private-debug", str(exc.exception))
+                conn.return_value.request.assert_called_once()
+                conn.return_value.close.assert_called_once()
 
     def test_existing_account_policy(self):
         root = {"user": "root", "uid": 0, "home": "/root"}

@@ -26,16 +26,27 @@ class Batch(unittest.TestCase):
         self.server = self.h.server
         self.devices = {}
 
-    def join(self, name, mode="client"):
+    def join(self, name, mode="client", *, attach=None):
         body = dict(op="join", name=name, mode=mode, platform="Linux")
         if mode in ("both", "target"):
             body.update(address=f"192.0.2.{len(self.devices)+1}", port=22, host_key=public())
+        if attach is not None:
+            body["attach_host_key"] = attach
         config = dict(server=fixture.ORIGIN, join=body, **fixture.cli.identity())
         status = fixture.cli.request(config, body)
         self.assertEqual(status["status"], "pending")
         config["id"] = status["id"]
         self.devices[config["id"]] = config
         return config["id"]
+
+    def imported(self, number):
+        ident, name, key = f"{number:032x}", f"storage-{number}", public()
+        with self.server.app.app_context(), self.server.db() as con:
+            con.execute("""INSERT INTO devices(id,name,mode,platform,status,address,port,host_key,
+                        principal,user,ca,aliases,imported,created)
+                        VALUES(?,?,'target','Linux','active',?,22,?,?,'operator',?,'[]',1,?)""",
+                        (ident, name, f"192.0.2.{number}", key, "previous-" + name, public(), self.server.now()))
+        return ident, name, key
 
     def request(self, ident, op, **fields):
         return fixture.cli.request(self.devices[ident], dict(op=op, **fields))
@@ -45,7 +56,7 @@ class Batch(unittest.TestCase):
         with self.server.app.app_context():
             con = self.server.db()
             return {name: [tuple(row) for row in con.execute("SELECT * FROM " + name + " ORDER BY 1,2")]
-                    for name in ("devices", "grants", "events", "flags")}
+                    for name in ("devices", "grants", "events", "flags", "ssh_accounts", "account_grants")}
 
     def edges(self):
         return set(self.state()["grants"])
@@ -175,22 +186,17 @@ class Batch(unittest.TestCase):
         self.h.issuer.sign.assert_not_called()
         self.access([client], [host])
         self.apply("role", [client, host], mode="off")
-        self.assertFalse(self.edges())
+        self.assertEqual(self.edges(), {(client, host)})
         with self.assertRaisesRegex(fixture.cli.Error, "403"):
             self.request(client, "list")
         self.apply("role", [host], mode="both")
         self.apply("role", [client], mode="client")
-        self.assertFalse(self.edges(), "Restoring a role must not restore earlier grants")
+        self.assertEqual(self.edges(), {(client, host)})
+        self.assertEqual([t["id"] for t in self.request(client, "list")["targets"]], [host])
 
     def test_imported_target_and_client_capabilities(self):
         laptop, host = self.active("client", "target")
-        imported = "d" * 32
-        with self.server.app.app_context(), self.server.db() as con:
-            con.execute("""INSERT INTO devices(id,name,mode,platform,status,address,port,host_key,
-                        principal,user,ca,aliases,imported,created)
-                        VALUES(?, 'legacy','target','Linux','active','192.0.2.180',22,?,
-                               'previous-legacy','operator',?,'[]',1,?)""",
-                        (imported, public(), public(), self.server.now()))
+        imported, _, _ = self.imported(180)
         row = self.rows()[imported]
         self.assertFalse(row["can_initiate"])
         self.assertTrue(row["can_receive"])
@@ -199,9 +205,155 @@ class Batch(unittest.TestCase):
             self.denied(dict(self.plan("role", ids, mode=mode), preview=True))
         self.access([laptop], [imported])
         self.apply("role", [imported], mode="off")
-        self.assertFalse(self.edges())
+        self.assertEqual(self.edges(), {(laptop, imported)})
+        self.assertEqual(self.request(laptop, "list")["targets"], [])
         self.apply("role", [imported], mode="target")
         self.assertFalse(self.rows()[imported]["can_initiate"])
+
+    def test_pause_and_resume_restore_each_effective_role_without_reissuing_grants(self):
+        client, host, both = ids = self.active("client", "both", "target")
+        self.apply("role", [host], mode="target")
+        self.apply("role", [both], mode="both")
+        self.access([client], [host, both])
+        self.access([both], [host])
+        edges = self.edges()
+        expected = {client: "client", host: "target", both: "both"}
+        paused = self.apply("role", ids, mode="off")
+        self.assertEqual(paused["removed"], [])
+        self.assertEqual(self.edges(), edges)
+        rows = self.rows()
+        self.assertEqual({i: rows[i]["resume_mode"] for i in ids}, expected)
+        for ident in ids:
+            self.assertEqual(rows[ident]["mode"], "off")
+            self.assertEqual(self.request(ident, "status")["role"], "off")
+            with self.assertRaisesRegex(fixture.cli.Error, "403"):
+                self.request(ident, "list")
+        with self.assertRaisesRegex(fixture.cli.Error, "403"):
+            self.request(client, "sign", target=host, public_key=public())
+        self.h.issuer.sign.assert_not_called()
+        commit, preview = self.preview(self.plan("role", ids, mode="resume"))
+        self.assertEqual(preview["modes"], expected)
+        self.assertEqual((preview["added"], preview["removed"]), ([], []))
+        self.denied(dict(commit, mode="both"))
+        self.h.api("batch", commit)
+        self.assertEqual(self.edges(), edges)
+        rows = self.rows()
+        self.assertEqual({i: rows[i]["mode"] for i in ids}, expected)
+        self.assertCountEqual([t["id"] for t in self.request(client, "list")["targets"]], [host, both])
+        self.h.target = self.devices[host]
+        self.assertIn("certificate", self.request(both, "sign", target=host, public_key=public()))
+
+    def test_resume_does_not_guess_previous_role_for_old_off_records(self):
+        client, host = self.active("client", "target")
+        self.apply("role", [client], mode="off")
+        # A pre-upgrade off device has an enrollment mode but no recorded role to resume.
+        with self.server.app.app_context(), self.server.db() as con:
+            con.execute("UPDATE devices SET mode='off' WHERE id=?", (host,))
+            con.execute("INSERT INTO flags VALUES(?,?)", ("enrolled:" + host, "target"))
+        rows = self.rows()
+        self.assertIsNone(rows[host]["resume_mode"])
+        self.assertEqual(rows[client]["resume_mode"], "client")
+        self.denied(dict(self.plan("role", [client, host], mode="resume"), preview=True))
+        self.assertEqual(self.rows()[client]["mode"], "off")
+        self.apply("role", [host], mode="target")
+        self.assertEqual(self.rows()[host]["mode"], "target")
+
+    def test_replace_preserves_paused_peers_but_explicit_removal_takes_effect(self):
+        a, b, c = self.active("both", "both", "both")
+        self.access([a], [b, c])
+        self.access([b, c], [a])
+        self.apply("role", [b], mode="off")
+        self.access([a], [], "replace")
+        self.access([a], [], "replace", "incoming")
+        self.assertEqual(self.edges(), {(a, b), (b, a)})
+        self.h.api(f"devices/{a}/access", dict(previous=[b], targets=[]))
+        self.assertEqual(self.edges(), {(a, b), (b, a)})
+        self.assertEqual(self.request(a, "list")["targets"], [])
+        with self.assertRaisesRegex(fixture.cli.Error, "403"):
+            self.request(a, "sign", target=b, public_key=public())
+        for source, target in ((b, c), (c, b)):
+            for operation in ("add", "replace"):
+                plan = self.plan("access", [source], direction="outgoing", operation=operation, peers=[target])
+                self.denied(dict(plan, preview=True))
+            previous = self.rows()[source]["targets"]
+            self.denied(dict(previous=previous, targets=[target]), path=f"devices/{source}/access")
+        self.access([a], [b], "remove")
+        self.access([b], [a], "remove")
+        self.assertFalse(self.edges())
+        self.apply("role", [b], mode="resume")
+        self.assertEqual(self.request(a, "list")["targets"], [])
+        self.assertEqual(self.request(b, "list")["targets"], [])
+
+    def test_revoke_paused_device_invalidates_resume_and_removes_grants(self):
+        a, b = self.active("both", "both")
+        self.access([a, b], [a, b])
+        self.apply("role", [a], mode="off")
+        commit, _ = self.preview(self.plan("role", [a], mode="resume"))
+        revoked = self.apply("revoke", [a])
+        self.assertCountEqual(revoked["removed"], [[a, b], [b, a]])
+        self.denied(commit, (409,))
+        self.denied(dict(self.plan("role", [a], mode="resume"), preview=True))
+        self.assertEqual(self.request(a, "status")["status"], "revoked")
+        self.assertFalse(self.edges())
+
+    def test_bulk_attach_preserves_host_identity_paused_state_and_access(self):
+        laptop, = self.active("client")
+        hosts = [self.imported(i) for i in (180, 181)]
+        first, second = [h[0] for h in hosts]
+        self.access([laptop], [first, second])
+        self.apply("role", [second], mode="off")
+        original = self.request(laptop, "list")["targets"]
+        pending = [self.join(name, attach=key) for _, name, key in hosts]
+        preview = self.apply("approve", pending, targets=[], clients=[])
+        self.assertEqual((preview["added"], preview["removed"], preview["account_removed"]), ([], [], []))
+        self.assertEqual(self.edges(), {(laptop, first), (laptop, second)})
+        self.assertEqual(self.request(laptop, "list")["targets"], original)
+        rows = self.rows()
+        self.assertEqual(set(rows), {first, second, laptop})
+        self.assertEqual(rows[second]["resume_mode"], "target")
+        for host, wire_id, role in zip((first, second), pending, ("target", "off")):
+            row = rows[host]
+            self.assertEqual((row["mode"], row["enrolled_mode"]), (role, "client"))
+            self.assertTrue(row["can_initiate"] and row["can_receive"] and row["imported"])
+            self.assertEqual(row["ssh_user"], "operator")
+            config = self.devices[wire_id]
+            for status in (self.request(wire_id, "status"), fixture.cli.request(config, config["join"])):
+                fixture.cli.validate_status(config, status)
+                self.assertEqual((status["id"], status["role"], status["mode"]), (wire_id, role, "client"))
+            with self.assertRaisesRegex(fixture.cli.Error, "403"):
+                self.request(wire_id, "list")
+            self.denied(dict(previous=[], targets=[first]), path=f"devices/{wire_id}/access")
+        self.apply("role", [second], mode="resume")
+        self.assertEqual(self.rows()[second]["mode"], "target")
+        self.apply("role", [first, second], mode="both")
+        self.assertEqual(self.request(pending[0], "list")["targets"], [])
+        self.access([first], [second])
+        self.assertEqual([t["id"] for t in self.request(pending[0], "list")["targets"]], [second])
+
+    def test_attach_batches_reject_mixed_approvals_duplicate_hosts_and_new_grants(self):
+        laptop, target = self.active("client", "target")
+        first, name, key = self.imported(180)
+        second, other_name, other_key = self.imported(181)
+        one, two = self.join(name, attach=key), self.join(other_name, attach=other_key)
+        duplicate = self.join(name, attach=key)
+        plain = self.join("ordinary")
+        for ids, targets, clients in (([one, plain], [], []), ([plain, two], [], []),
+                                      ([one, duplicate], [], []), ([one, two], [target], []),
+                                      ([one], [target], []), ([one, two], [], [laptop])):
+            self.denied(dict(self.plan("approve", ids, targets=targets, clients=clients), preview=True))
+        self.denied({}, path=f"devices/{one}/approve")
+        self.denied({"targets": [target]}, path=f"devices/{two}/approve")
+        for ids in ([one, plain], [one, duplicate]):
+            self.denied(dict(self.plan("reject", ids), preview=True))
+        self.apply("reject", [one, two])
+        for ident in (one, two):
+            self.assertEqual(self.request(ident, "status")["status"], "rejected")
+        rows = self.rows()
+        for ident in (first, second):
+            self.assertFalse(rows[ident]["can_initiate"])
+            self.assertEqual((rows[ident]["mode"], rows[ident]["status"]), ("target", "active"))
+        self.assertEqual(rows[plain]["status"], "pending")
+        self.assertEqual(rows[duplicate]["status"], "pending")
 
     def test_revocation_stops_certificate_issuance(self):
         client, host, peer = self.active("client", "target", "both")

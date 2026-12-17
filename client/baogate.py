@@ -241,12 +241,15 @@ def post(server, path, payload):
         conn.request("POST", url.path + "/v1/" + path, json.dumps(payload).encode("ascii"),
                      {"Content-Type": "application/json"})
         res = conn.getresponse()
-        raw = res.read(1048577)
-        check(len(raw) <= 1048576, "Oversized server response")
-        data = json.loads(raw)
-        check(isinstance(data, dict), "Unexpected response")
-        if not 200 <= res.status < 300 or "error" in data:
-            raise Error("Server HTTP %d: %s" % (res.status, ascii(str(data.get("error", ""))[:200])))
+        status = "Gateway HTTP %d" % res.status
+        check(200 <= res.status < 300, status + " (request failed, no automatic retry)")
+        try:
+            raw = res.read(1048577)
+            check(len(raw) <= 1048576, status + " (oversized response)")
+            data = json.loads(raw)
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            raise Error(status + " (invalid or incomplete JSON response, no automatic retry)") from None
+        check(isinstance(data, dict) and "error" not in data, status + " (unexpected response)")
         return data
     finally:
         conn.close()
@@ -590,9 +593,19 @@ def existing_target(config, path, trust, line, remove):
     save(path, config)
 
 
+def ssh_enrolled(config):
+    body = config["join"]
+    if body["mode"] in ("target", "both"):
+        return True  # Includes legacy dedicated-account enrollments.
+    return (body["mode"] == "client" and body.get("platform") == "Linux"
+            and all(body.get(k) for k in ("address", "port", "host_key", "user"))
+            and config.get("local_account", {}).get("user") == body["user"]
+            and "attach_host_key" not in body)
+
+
 def target_account(config, path, trust, remove=False):
     enrollment = config["join"]
-    check(enrollment["mode"] in ("target", "both"), "No target enrollment")
+    check(ssh_enrolled(config), "No target enrollment")
     if remove:
         check(sys.platform.startswith("linux") and os.geteuid() == 0, "Removal requires local Linux root")
     else:
@@ -711,7 +724,7 @@ def resume(config, path, wait, submit=False, *, with_role=False):
             config["id"] = result["id"]
             save(path, config)
         if result["status"] == "installing":
-            check(not config.get("removed") and config["join"]["mode"] in ("target", "both"),
+            check(not config.get("removed") and ssh_enrolled(config),
                   "Local target installation is not enabled")
             target_account(config, path, result["trust"])
             result = request(config, {"op": "installed"})
@@ -846,11 +859,12 @@ def main(argv=None):
     parser.add_argument("--trusted-ca", action="append", help="Additional per-run CA fingerprint restriction")
     sub = parser.add_subparsers(dest="action", required=True)
     enroll = sub.add_parser("join", aliases=["init"])
-    enroll.add_argument("--mode", choices=["client", "target", "both"])
+    enroll.add_argument("--mode", choices=["client", "target", "both"],
+                        help="Initial role (default: target with --address, otherwise client)")
     enroll.add_argument("--name")
     enroll.add_argument("--user", help="Existing Linux login for a new target (default: sudo caller or local user)")
     enroll.add_argument("--attach", metavar="HOSTNAME", help="Apply as a client on an imported Linux target")
-    enroll.add_argument("--address")
+    enroll.add_argument("--address", help="Register Linux SSH capability too, using this reachable IP")
     enroll.add_argument("--port", type=int)
     enroll.add_argument("--wait", type=int, default=300, metavar="SECONDS")
     enroll.add_argument("--require-tpm", action="store_true")
@@ -879,6 +893,8 @@ def main(argv=None):
             check(server_url(args.server) == config["server"], "Device is bound to another server")
         if joining:
             saved = config["join"]
+            check(args.address is None or ssh_enrolled(config),
+                  "Cannot add SSH to this existing identity in place. Keep its original enrollment.")
             if args.attach is not None:
                 check(saved.get("attach_host_key") and args.attach == saved["name"],
                       "Cannot attach an existing identity to another enrollment")
@@ -895,13 +911,14 @@ def main(argv=None):
         url = server_url(args.server)
         name = args.attach or args.name or socket.gethostname().split(".")[0].lower()
         check(re.fullmatch(NAME, name), "Use --name with a short lowercase hostname")
-        mode = args.mode or "client"
+        mode = args.mode or ("target" if args.address is not None else "client")
         body = dict(op="join", name=name, mode=mode, platform=platform.system())
         account = None
-        check(args.user is None or mode in ("target", "both"), "--user requires target or both mode")
+        check(args.user is None or args.address is not None, "--user requires a Linux SSH address")
         if args.attach is not None:
             body["attach_host_key"] = host_public_key()
-        elif mode in ("target", "both"):
+        elif args.address is not None or mode in ("target", "both"):
+            check(body["platform"] == "Linux", "Only Linux supports SSH host enrollment")
             check(args.address, "Supply --address for Linux targets")
             port = args.port if args.port is not None else 22
             account = enrollment_account(args.user)
@@ -935,12 +952,22 @@ def main(argv=None):
             print("SSH host", fingerprint(host_key), flush=True)
         if "user" in config["join"]:
             print("SSH account", config["join"]["user"], flush=True)
+            if joining and config["join"]["mode"] == "client":
+                print("Full registration installs SSH trust after approval. Initial role: client.", flush=True)
+        elif (joining and config["join"].get("platform") == "Linux"
+              and not host_key and not ssh_enrolled(config)):
+            print("Client only. No SSH access will be installed. For a new Linux enrollment with SSH, use\n"
+                  "sudo -H python3 client/baogate.py --server https://GATEWAY join --address HOST_IP\n"
+                  "Requires a trusted root console, reachable SSH host and existing account with authorized_keys.\n"
+                  "Existing identities cannot be upgraded by changing OS users.", flush=True)
         if joining and args.wait:
             print("Waiting for device approval. Run join again to resume.", flush=True)
     state, role = resume(config, path, args.wait if joining else 0, submit=joining, with_role=True)
     if joining or args.action == "status":
         print(state)
         print("Role", role, "-", ROLES[role] if state == "active" else "awaiting activation or unavailable")
+        if state == "active" and "attach_host_key" in config["join"] and role in ("target", "off"):
+            print("Attachment keeps the existing role. Outbound signing requires client or both and a target grant.")
         if state == "installing":
             print("Run join from the local Linux root console to install trust.")
         return 0 if state == "active" or args.action == "status" else 2

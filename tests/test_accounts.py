@@ -23,12 +23,7 @@ class Accounts(unittest.TestCase):
         self.ca = fixture.cli.public(self.h.ca.public_key())
 
     def state(self):
-        data = self.b.state()
-        with self.server.app.app_context():
-            con = self.server.db()
-            for name in ("ssh_accounts", "account_grants"):
-                data[name] = [tuple(row) for row in con.execute("SELECT * FROM " + name + " ORDER BY 1,2")]
-        return data
+        return self.b.state()
 
     def plan(self, target, action, **fields):
         return dict(revision=self.h.get("overview")["revision"], target=target, action=action, **fields)
@@ -272,6 +267,86 @@ class Accounts(unittest.TestCase):
         self.assertEqual(self.state()["account_grants"], [])
         self.assertEqual(self.directory(third), {})
         self.unsigned(third, host, account=extra)
+
+    def test_pause_preserves_both_directions_and_resume_restores_signing(self):
+        a, host = self.b.active("both", "both")
+        one, two = self.register(a), self.register(host)
+        self.grant(a, one, host)
+        self.grant(host, two, a)
+        self.b.access([a], [host])
+        before = self.state()["account_grants"]
+        preview = self.b.apply("role", [a], mode="off")
+        self.assertEqual((preview["removed"], preview["account_removed"]), ([], []))
+        self.assertEqual(self.state()["account_grants"], before)
+        self.assertEqual(self.directory(host), {})
+        self.unsigned(a, host, account=two)
+        self.unsigned(a, host)
+        self.unsigned(host, a, account=one)
+        self.b.apply("role", [a], mode="resume")
+        self.signed(a, host)
+        self.signed(a, host, two)
+        self.signed(host, a, one)
+
+    def test_paused_client_can_be_retained_or_removed_but_never_added(self):
+        a, b, c, host = self.b.active("client", "client", "client", "target")
+        account = self.register(host)
+        other = self.register(host, "operator")
+        self.grant(host, account, a, b)
+        self.b.apply("role", [a], mode="off")
+        self.grant(host, account, a, c)
+        self.denied(self.plan(host, "access", account=other, clients=[a, b]))
+        self.unsigned(a, host, account=account)
+        self.unsigned(b, host, account=account)
+        self.signed(c, host, account)
+        self.grant(host, account, c)
+        self.denied(self.plan(host, "access", account=account, clients=[a, c]))
+        self.b.apply("role", [a], mode="resume")
+        self.assertEqual(self.directory(a), {})
+        self.unsigned(a, host, account=account)
+        self.signed(c, host, account)
+
+    def test_paused_target_allows_only_reducing_existing_access(self):
+        a, b, c, host = self.b.active("client", "client", "client", "target")
+        account = self.register(host)
+        self.grant(host, account, a, b)
+        self.b.apply("role", [host], mode="off")
+        self.denied(self.plan(host, "register", user="other"))
+        self.denied(self.plan(host, "access", account=account, clients=[b, c]))
+        self.grant(host, account, b)
+        self.unsigned(b, host, account=account)
+        self.b.apply("role", [host], mode="resume")
+        self.unsigned(a, host, account=account)
+        self.signed(b, host, account)
+
+    def test_revoking_paused_device_clears_all_extra_grants(self):
+        a, host = self.b.active("both", "both")
+        one, two = self.register(a), self.register(host)
+        self.grant(a, one, host)
+        self.grant(host, two, a)
+        self.b.apply("role", [a], mode="off")
+        preview = self.b.apply("revoke", [a])
+        self.assertCountEqual(preview["account_removed"], [[a, host, "deploy"], [host, a, "deploy"]])
+        self.assertFalse(self.state()["account_grants"])
+        self.unsigned(a, host, account=two)
+        self.unsigned(host, a, account=one)
+
+    def test_attachment_preserves_extra_accounts_on_active_and_paused_hosts(self):
+        laptop, = self.b.active("client")
+        hosts = [self.b.imported(n) for n in (180, 181)]
+        accounts = [self.register(host) for host, _, _ in hosts]
+        for (host, _, _), ident in zip(hosts, accounts):
+            self.grant(host, ident, laptop)
+        self.b.apply("role", [hosts[1][0]], mode="off")
+        pending = [self.b.join(name, attach=key) for _, name, key in hosts]
+        before = self.state()
+        self.b.apply("approve", pending, targets=[], clients=[])
+        after = self.state()
+        for table in ("ssh_accounts", "account_grants"):
+            self.assertEqual(before[table], after[table])
+        self.signed(laptop, hosts[0][0], accounts[0])
+        self.unsigned(laptop, hosts[1][0], account=accounts[1])
+        self.b.apply("role", [hosts[1][0]], mode="resume")
+        self.signed(laptop, hosts[1][0], accounts[1])
 
     def test_failed_replacement_and_batch_changes_roll_back(self):
         a, b, host = self.b.active("client", "client", "target")

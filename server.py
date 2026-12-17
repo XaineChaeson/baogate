@@ -385,7 +385,7 @@ def enrolled_mode(d):
 
 def directory_snapshot():
     """Read authorization state in one transaction. Heartbeats must not stale a preview."""
-    links=dict(db().execute("SELECT key,value FROM flags WHERE key LIKE 'attach:%' OR key LIKE 'enrolled:%'"))
+    links=dict(db().execute("SELECT key,value FROM flags WHERE key LIKE 'attach:%' OR key LIKE 'enrolled:%' OR key LIKE 'resume:%'"))
     rows={}
     for item in db().execute("""SELECT * FROM devices WHERE status!='pending' OR created>=?
                                ORDER BY created DESC,name,id""",(now()-86400,)):
@@ -393,6 +393,7 @@ def directory_snapshot():
         ident=d["id"]
         d["enrolled_mode"]=links.get("enrolled:"+ident,d["mode"])
         d["attach_to"]=links.get("attach:"+ident)
+        d["resume_mode"]=links.get("resume:"+ident) if d["mode"]=="off" else None
         d["can_initiate"]=bool(d["fingerprint"])
         d["can_receive"]=bool(d["host_key"])
         d["accounts"]=[]
@@ -422,7 +423,7 @@ def overview():
         public_ca=None
         for ident,d in devices.items():
             fields=("id name platform mode status created last_seen address port fingerprint "
-                    "enrolled_mode can_initiate can_receive attach_to").split()
+                    "enrolled_mode can_initiate can_receive attach_to resume_mode").split()
             host=devices.get(d["attach_to"],d)
             if d["accounts"] and public_ca is None:
                 public_ca=ca_key()
@@ -457,13 +458,14 @@ def accounts():
         target=body.get("target")
         require(isinstance(target,str) and target in records,"设备不存在",409)
         d=records[target]
-        require(d["status"]=="active" and d["mode"] in TARGET and d["can_receive"],
+        require(d["status"]=="active" and d["mode"] in TARGET|{"off"} and d["can_receive"],
                 "设备未启用接收连接",409)
         action=body.get("action")
         fields={"register":{"user"},"access":{"account","clients"},"remove":{"account"}}
         require(type(action) is str and action in fields and
                 set(body)=={"action","target","revision"}|fields[action],"账号操作参数不匹配")
         if action=="register":
+            require(d["mode"] in TARGET,"请先恢复主机接收连接",409)
             user=body["user"]
             require(isinstance(user,str) and re.fullmatch(LOGIN,user),"系统账号名无效")
             require(len(d["accounts"])<64,"每台设备最多 64 个附加账号",409)
@@ -485,8 +487,11 @@ def accounts():
                 db().execute("DELETE FROM ssh_accounts WHERE id=? AND target=?",(ident,target))
             else:
                 new=set(selected_ids(body["clients"]))
-                require(all(c in records and c!=target and records[c]["status"]=="active" and
-                            records[c]["mode"] in CLIENT and records[c]["can_initiate"] for c in new),
+                # A paused edge may be kept or explicitly removed, never added.
+                require(d["mode"] in TARGET or new<=old,"暂停期间只能移除权限",409)
+                require(all(c in records and c!=target and records[c]["status"]=="active"
+                            and (records[c]["mode"] in CLIENT or (c in old and records[c]["mode"]=="off"))
+                            and records[c]["can_initiate"] for c in new),
                         "发起设备已变更或不支持连接",409)
                 db().executemany("DELETE FROM account_grants WHERE client=? AND account=?",
                                  [(c,ident) for c in old-new])
@@ -532,6 +537,12 @@ def batch_plan(body,devices,grants):
     updates={}
     attached={}
     skipped=0
+    modes={}
+    bindings=[devices[i]["attach_to"] for i in ids if devices[i]["attach_to"]]
+    if bindings and action in ("approve","reject"):
+        require(len(bindings)==len(ids) and len(set(bindings))==len(ids),
+                "补登记须独立成组，每台主机只能选择一份申请",409)
+        require(not body.get("targets") and not body.get("clients"),"补登记不更改访问权限",409)
 
     def peers(key,modes):
         values=selected_ids(body.get(key,[]))
@@ -544,31 +555,39 @@ def batch_plan(body,devices,grants):
         for ident in ids:
             updates[ident]={"status":"rejected" if action=="reject" else "revoked"}
     elif action=="role":
-        role=body.get("mode")
-        require(type(role) is str and role in CLIENT|TARGET|{"off"},"无效角色")
+        requested=body.get("mode")
+        require(type(requested) is str and requested in CLIENT|TARGET|{"off","resume"},"无效角色")
         for ident in ids:
             d=devices[ident]
+            role=requested
+            if requested=="resume":
+                role=d["resume_mode"]
+                require(d["mode"]=="off" and role in CLIENT|TARGET,"没有可恢复的连接模式，请选择具体模式",409)
             require(role not in CLIENT or d["can_initiate"],"请先从该设备补登记发起身份",409)
             require(role not in TARGET or d["can_receive"],"设备缺少 SSH 主机密钥和入站信任",409)
+            modes[ident]=role
             if role!=d["mode"]:
                 updates[ident]={"mode":role}
-        after={(a,b) for a,b in before if (a not in selected or role in CLIENT)
-                                      and (b not in selected or role in TARGET)}
+        # Pause gates issuance without snapshotting or rewriting ACLs. Explicit
+        # removals during a pause stay removed, even after a later resume.
+        after={(a,b) for a,b in before if (a not in selected or modes[a] in CLIENT|{"off"})
+                                      and (b not in selected or modes[b] in TARGET|{"off"})}
     elif action=="access":
         operation=body.get("operation")
         direction=body.get("direction")
         require(operation in ("add","remove","replace") and direction in ("incoming","outgoing")
                 and "peers" in body,"缺少授权范围或方向")
         outgoing=direction=="outgoing"
-        wanted=peers("peers",TARGET if outgoing else CLIENT)
+        removable={"off"} if operation=="remove" else set()
+        wanted=peers("peers",(TARGET if outgoing else CLIENT)|removable)
         require(wanted or operation=="replace","请选择对端")
-        require(all(devices[i]["mode"] in (CLIENT if outgoing else TARGET) for i in ids),
+        require(all(devices[i]["mode"] in ((CLIENT if outgoing else TARGET)|removable) for i in ids),
                 "所选设备的访问方向不匹配",409)
         if operation=="replace":
             # An installation in progress cannot be edited implicitly.
             def preserve(pair):
                 source,peer=pair if outgoing else pair[::-1]
-                return source not in selected or devices[peer]["status"]!="active"
+                return source not in selected or devices[peer]["status"]!="active" or devices[peer]["mode"]=="off"
             after={pair for pair in before if preserve(pair)}
         for i in ids:
             skipped+=int(i in wanted)
@@ -594,16 +613,16 @@ def batch_plan(body,devices,grants):
             if d["attach_to"]:
                 source=d["attach_to"]
                 h=devices.get(source)
-                require(len(ids)==1 and h and h["imported"] and h["status"]=="active"
+                require(h and h["imported"] and h["status"]=="active"
                         and h["name"]==d["name"] and not h["fingerprint"] and source not in targets
                         and h["mode"] in ("target","off") and d["mode"]=="client",
-                        "补登记需要单独审批，请核对主机与身份",409)
+                        "补登记与现有主机不匹配，请核对主机与身份",409)
                 attached[ident]=source
-                updates[source]={"mode":"both" if h["mode"]=="target" else "client","fingerprint":d["fingerprint"]}
+                updates[source]={"fingerprint":d["fingerprint"]}
                 changed.add(ident)
             else:
                 candidates.append(d)
-                if d["mode"] in TARGET:
+                if d["host_key"]:
                     ca=ca or ca_key()
                     require(ca!=d["host_key"],"目标不能使用 CA 作为主机密钥")
                     updates[ident]={"status":"installing","ca":ca}
@@ -620,15 +639,15 @@ def batch_plan(body,devices,grants):
         for host,d in devices.items():
             for a in d["accounts"]:
                 for source in a["clients"]:
-                    if ((source in selected and body.get("mode") not in CLIENT)
-                            or (host in selected and body.get("mode") not in TARGET)):
+                    if ((source in selected and modes.get(source) not in CLIENT|{"off"})
+                            or (host in selected and modes.get(host) not in TARGET|{"off"})):
                         account_removed.append([source,host,a["user"]])
     require(len(added)+len(removed)+len(account_removed)<=5000,"单次最多变更 5000 条访问关系，请分批操作")
     changed.update(updates)
     for pair in added+removed:
         changed.update(selected.intersection(pair))
     summary=dict(added=added,removed=removed,account_removed=sorted(account_removed),
-                 changed=sorted(changed),skipped_self=skipped)
+                 changed=sorted(changed),skipped_self=skipped,modes=modes)
     return summary,updates,attached
 
 
@@ -644,6 +663,12 @@ def commit_plan(action,devices,plan):
     for ident,fields in updates.items():
         if "mode" in fields:
             db().execute("INSERT OR IGNORE INTO flags VALUES(?,?)",("enrolled:"+ident,devices[ident]["enrolled_mode"]))
+            if fields["mode"]=="off":
+                db().execute("INSERT OR REPLACE INTO flags VALUES(?,?)",("resume:"+ident,devices[ident]["mode"]))
+            else:
+                db().execute("DELETE FROM flags WHERE key=?",("resume:"+ident,))
+        if fields.get("status")=="revoked":
+            db().execute("DELETE FROM flags WHERE key=?",("resume:"+ident,))
         for column,value in fields.items():
             require(column in ("status","mode","ca","fingerprint"))
             db().execute("UPDATE devices SET "+column+"=? WHERE id=?",(value,ident))
@@ -761,7 +786,9 @@ def join(fingerprint,b,d):
         host=one("SELECT * FROM devices WHERE imported=1 AND name=? AND host_key=?",name,attach)
         require(host and host["status"]=="active" and host["fingerprint"] in (None,fingerprint),
                 "无法匹配可补登记的主机",409)
-    if mode in TARGET:
+    if mode in TARGET or key is not None:
+        if mode=="client":
+            require(platform=="Linux" and attach is None and "user" in b,"请提供完整的 Linux 主机登记信息")
         login=b.get("user","baogate")
         require(isinstance(login,str) and re.fullmatch(LOGIN,login),"系统账号名无效")
         address(ip,port)
@@ -831,7 +858,7 @@ def device():
         ident=d["id"]
         db().execute("UPDATE devices SET last_seen=? WHERE id=?",(now(),ident))
         if op=="installed":
-            require(d["mode"] in TARGET and d["status"] in ("installing","active") and d["ca"]==ca_key(),
+            require(d["host_key"] and not d["imported"] and d["status"] in ("installing","active") and d["ca"]==ca_key(),
                     "尚未批准安装",403)
             if d["status"]=="installing":
                 db().execute("UPDATE devices SET status='active' WHERE id=?",(ident,))

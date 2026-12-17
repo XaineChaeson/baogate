@@ -26,7 +26,7 @@ python3 client/baogate.py --server https://gate.example.org join --name laptop
 Approve the client in the dashboard. On the new Linux server, review the [SSH login requirements](client/README.md#enroll-an-existing-linux-ssh-login) and run the installer from the intended login
 
 ```sh
-sudo -H python3 client/baogate.py --server https://gate.example.org join --name build-host --mode target --address 192.0.2.10
+sudo -H python3 client/baogate.py --server https://gate.example.org join --name build-host --address 192.0.2.10
 ```
 
 The installer defaults to the verified original sudo user. Direct root enrollment selects `root`, which gives clients full control. Use `--user` to select another existing login. Check the login and both fingerprints before granting the laptop access. Leave the target process running through approval or run `sudo -H python3 client/baogate.py join` again locally. The target becomes available after the installer reports success. On the laptop, run
@@ -36,6 +36,8 @@ python3 client/baogate.py list
 python3 client/baogate.py doctor build-host
 python3 client/baogate.py go build-host uname -a
 ```
+
+The address tells the Linux installer to register both a device identity and an SSH host in one request. The initial mode defaults to receive only. Include `--mode both` or `--mode client` with the address to start in another mode. The device identity stays with the user running the installer, normally root. A client without an address registers only its initiating identity. Windows currently supports initiating connections only.
 
 A grant is directional. Approving a target does not confer any outbound permissions. Revocation stops new issuance through this gateway. Existing certificates and open sessions need separate handling.
 
@@ -53,9 +55,13 @@ When removing a login, save its exact trust line, revoke it in the dashboard and
 
 Select up to 100 devices in the dashboard. Review fingerprints before approving a group of requests. For active devices, choose who they can reach or who can reach them. Add keeps existing permissions, remove subtracts selected pairs, and replace sets the complete scope for active peers. Review the exact additions and removals, including the receiving SSH account, before confirming. The server commits the entire batch in one SQLite transaction. A changed directory, expired confirmation or failed operation requires a new preview. Each batch may change up to 5,000 directed grants.
 
-An active device can initiate, receive, do both or pause. Disabling a direction removes all grants in that direction, including additional accounts and grants awaiting installation. Re-enabling that direction starts with no restored permissions. Batch access edits apply to default logins. Scope replacement leaves in-progress installations and additional login grants alone.
+The device details show registered capabilities separately from the current mode. When a group has different capabilities, review the ineligible devices and explicitly select the eligible subset before previewing. A direction requires its registered capability and a separate grant.
 
-Initiating requires a registered device key. Receiving requires a verified SSH target with local trust. An imported Linux target can [request an initiating identity](client/README.md#request-client-access-from-an-imported-linux-target) without replacing its host record. Review this request individually. A public host key alone cannot prove possession of a machine. Use the current client on devices whose roles change.
+- **Pause** blocks new certificates in both directions and preserves default and additional login grants. **Resume** restores each selected device's previous mode. Removing a grant while paused keeps it removed after resuming. For devices paused before this feature was installed, choose an explicit mode if the previous mode is unknown.
+- Switching to initiate only or receive only removes grants in the disabled direction. Review the removal list, including additional accounts and installations in progress. Revoking a device deletes its grants.
+- Batch access edits apply to default logins. Scope replacement leaves paused peers, installations in progress and additional login grants alone. Use explicit removal to delete a paused grant.
+
+Initiating requires a registered device key. Receiving requires a verified SSH target with local trust. An imported Linux target can [request an initiating identity](client/README.md#request-client-access-from-an-imported-linux-target) without replacing its host record. Group these requests separately and verify both fingerprints for each device over a trusted channel. A public host key alone cannot prove possession of a machine. Approval preserves each host's active or paused mode and grants. Use the current client on devices whose roles change.
 
 ## How a connection works
 

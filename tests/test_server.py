@@ -190,7 +190,8 @@ class BrokerTest(unittest.TestCase):
 
     def enroll(self, name, target=False):
         extra = ["--mode", "target", "--address", "192.0.2.20"] if target else []
-        self.run_cli(name, "join", "--name", name, "--wait", "0", *extra, code=2)
+        with patch.object(cli.platform, "system", return_value="Linux"):
+            self.run_cli(name, "join", "--name", name, "--wait", "0", *extra, code=2)
         return json.loads((self.folder / (name + ".json")).read_bytes())
 
     def test_passkey_origin_uv_replay_and_csrf(self):
@@ -238,27 +239,89 @@ class BrokerTest(unittest.TestCase):
             with self.assertRaisesRegex(cli.Error, "403"):
                 cli.targets(config)
             body = dict(revision=rows["revision"], ids=[ident], action="approve",
-                        targets=[target["id"]], clients=[])
-            self.api("batch", dict(body, preview=True, targets=[host_id]), status=409)
+                        targets=[], clients=[])
             preview = self.api("batch", dict(body, preview=True))
-            self.assertEqual(preview["added"], [[host_id, target["id"]]])
+            self.assertEqual((preview["added"], preview["removed"]), ([], []))
             self.api("batch", dict(body, confirmation=preview["confirmation"]))
-            self.assertIn("both", self.run_cli("local", "join", "--wait", "0"))
-            self.assertIn("testhost", self.run_cli("local", "list"))
+            self.assertIn("target", self.run_cli("local", "join", "--wait", "0"))
+            with self.assertRaisesRegex(cli.Error, "403"):
+                cli.targets(config)
         self.assertEqual(cli.targets(laptop)[0]["id"], host_id)
         snapshot = self.get("overview")
         by_id = {r["id"]: r for r in snapshot["devices"]}
         self.assertNotIn(ident, by_id)
         self.assertTrue(by_id[host_id]["imported"])
         self.assertEqual(by_id[host_id]["ssh_user"], "operator")
-        self.assertEqual(by_id[host_id]["mode"], "both")
-        body = dict(action="role", revision=snapshot["revision"], ids=[host_id], mode="target")
+        self.assertEqual(by_id[host_id]["mode"], "target")
+        self.assertEqual(by_id[host_id]["enrolled_mode"], "client")
+        self.assertTrue(by_id[host_id]["can_initiate"])
+        self.assertEqual(by_id[host_id]["targets"], [])
+        self.api("devices/" + host_id + "/access", {"targets": [target["id"]], "previous": []}, 409)
+        body = dict(action="role", revision=snapshot["revision"], ids=[host_id], mode="both")
+        preview = self.api("batch", dict(body, preview=True))
+        self.api("batch", dict(body, confirmation=preview["confirmation"]))
+        self.assertEqual(cli.targets(config), [])
+        self.api("devices/" + host_id + "/access", {"targets": [target["id"]], "previous": []})
+        self.assertIn("testhost", self.run_cli("local", "list"))
+        body = dict(body, revision=self.get("overview")["revision"], mode="target")
         preview = self.api("batch", dict(body, preview=True))
         self.api("batch", dict(body, confirmation=preview["confirmation"]))
         self.assertEqual(cli.targets(laptop)[0]["id"], host_id)
         with self.assertRaisesRegex(cli.Error, "403"):
             cli.targets(config)
         self.assertIn("target", self.run_cli("local", "status"))
+
+    def test_full_linux_registration_installs_trust_before_client_activation(self):
+        self.bootstrap()
+        peer = self.enroll("peer")
+        self.api(f"devices/{peer['id']}/approve")
+        owner = dict(user="operator", uid=1002, home="/home/operator")
+        with patch.object(cli.platform, "system", return_value="Linux"), \
+                patch.object(cli, "enrollment_account", return_value=owner):
+            self.run_cli("node", "join", "--name", "node", "--mode", "client", "--address", "192.0.2.9",
+                         "--user", "operator", "--wait", "0", code=2)
+            config = json.loads((self.folder / "node.json").read_bytes())
+            ident = config["id"]
+            row = next(d for d in self.get("overview")["devices"] if d["id"] == ident)
+            self.assertEqual((row["mode"], row["enrolled_mode"], row["ssh_user"]), ("client", "client", "operator"))
+            self.assertTrue(row["can_initiate"] and row["can_receive"])
+            self.api(f"devices/{ident}/approve", {"clients": [peer["id"]]}, 400)
+            self.api(f"devices/{ident}/approve")
+            reply = cli.request(config, {"op": "status"})
+            self.assertEqual(reply["status"], "installing")
+            self.assertEqual(reply["trust"]["user"], "operator")
+            self.account.assert_not_called()
+            with self.assertRaisesRegex(cli.Error, "403"):
+                cli.targets(config)
+            self.run_cli("node", "join", "--wait", "0")
+            self.account.assert_called_once()
+        status = cli.request(config, {"op": "status"})
+        self.assertEqual((status["status"], status["mode"], status["role"]), ("active", "client", "client"))
+        self.assertEqual(cli.targets(config), [])
+        access = f"devices/{peer['id']}/access"
+        self.api(access, {"targets": [ident], "previous": []}, 409)
+        self.assertEqual(cli.targets(peer), [])
+        body = dict(action="role", ids=[ident], mode="both", revision=self.get("overview")["revision"])
+        preview = self.api("batch", dict(body, preview=True))
+        self.api("batch", dict(body, confirmation=preview["confirmation"]))
+        self.assertEqual(cli.targets(peer), [])
+        self.api(access, {"targets": [ident], "previous": []})
+        self.assertEqual(cli.targets(peer)[0]["user"], "operator")
+        status = cli.request(config, {"op": "status"})
+        self.assertEqual((status["mode"], status["role"]), ("client", "both"))
+
+    def test_full_client_join_requires_linux_and_all_ssh_fields(self):
+        self.bootstrap()
+        body = dict(op="join", name="node", mode="client", address="192.0.2.10", port=22,
+                    user="operator", host_key=self.host, platform="Linux")
+        variants = [{k: v for k, v in body.items() if k != field}
+                    for field in ("address", "port", "user", "host_key")]
+        variants += [dict(body, platform="Windows"), dict(body, user=None)]
+        for invalid in variants:
+            config = dict(server=ORIGIN, join=invalid, **cli.identity())
+            with self.assertRaisesRegex(cli.Error, "400"):
+                cli.request(config, invalid)
+        self.assertEqual(self.get("overview")["devices"], [])
 
     def test_device_challenge_replay_and_tamper(self):
         client = self.enroll("laptop")

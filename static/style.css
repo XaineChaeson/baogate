@@ -185,6 +185,7 @@ tbody tr:hover { background: #f8faff; }
 .name { display: block; font-weight: 600; color: var(--ink); font-size: .96rem; overflow-wrap: anywhere; line-height: 1.4; }
 .identity small { display: block; overflow-wrap: anywhere; margin-top: .12rem; font-size: .79rem; }
 .role, .addr { color: #394961; font-size: .866rem; }
+.capability { display: block; margin-top: .13rem; font-size: .76rem; }
 .addr { overflow-wrap: anywhere; font-family: ui-monospace, Consolas, monospace; font-size: .84rem; }
 .row-action { padding-left: .28rem; }
 .row-action button { min-height: 2.13rem; font-size: .84rem; padding: .35rem .9rem; }
@@ -340,6 +341,23 @@ label.option:has(input:checked) { background: var(--wash); }
 .modes .option:has(input:checked) { border-color: #6383e8; }
 .modes small { display: block; margin-top: .15rem; }
 .modes ~ .help { margin-bottom: .65rem; }
+.modes .option:has(input:disabled) { opacity: 1; background: #f6f7f9; color: #647289; }
+.mode-overview, .ability-help { margin-bottom: 1rem; border-bottom: 1px solid var(--line); padding-bottom: .65rem; }
+.mode-overview .line, .ability-help .line { padding-block: .3rem; font-size: .85rem; }
+.mode-overview bdi, .ability-help bdi { min-width: 0; overflow-wrap: anywhere; }
+.mode-overview span, .ability-help span { text-align: right; color: var(--sub); flex-shrink: 0; max-width: 70%; }
+.ability-help { margin-top: 1rem; border: none; border-radius: var(--radius); padding: .85rem 1rem; background: #fff7e8; }
+.ability-help span, .ability-help strong, .identity .paused-note { color: #804800; }
+.enroll-steps { margin-top: .55rem; }
+.enroll-steps summary { color: var(--blue); cursor: pointer; font-weight: 550; }
+.enroll-steps p { margin-top: .65rem; }
+.enroll-steps .print { margin: .5rem 0; }
+.enroll-steps code { background: white; }
+.restricted { padding: .3rem .55rem .45rem; }
+.restricted .help { color: var(--warn); }
+.restricted .subtle, .subjects .subtle { margin-left: -.5rem; padding: .4rem .5rem; min-height: 2.2rem; }
+.mode-feedback { padding: .75rem 1rem; background: var(--paper); border-radius: var(--radius); }
+.preserved { margin-top: .65rem; }
 .operations { margin-bottom: .9rem; background: var(--paper); padding: 4px; border-radius: 10px; }
 .operations button { flex: 1; background: transparent; border-color: transparent; }
 .operations button[aria-pressed=true] { background: white; border-color: #d7e0ec; color: var(--blue); box-shadow: 0 1px 3px #17285011; }
@@ -416,6 +434,7 @@ dialog[aria-busy=true] #actions::before { content: "处理中…"; color: var(--
   tbody th { grid-area: name; }
   .current { grid-area: status; text-align: right; }
   .role { grid-area: role; margin-top: .75rem; }
+  .capability { display: inline; margin-left: .6rem; }
   .addr { grid-area: addr; }
   .seen { grid-area: seen; }
   .row-action { grid-area: button; align-self: end; }
