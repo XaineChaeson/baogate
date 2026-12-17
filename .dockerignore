@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!requirements.txt
+!server.py
+!oidc_login.py
+!issuer.py
+!static/
+static/*
+!static/index.html
+!static/app.js
+!static/style.css
+!static/mark.svg

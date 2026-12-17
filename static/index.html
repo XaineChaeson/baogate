@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light">
+  <title>BaoGate · 设备管理</title>
+  <link rel="icon" type="image/svg+xml" href="/static/mark.svg">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <noscript>请启用 JavaScript 后登录 BaoGate。</noscript>
+  <div id="boot" class="center">
+    <img src="/static/mark.svg" width="44" height="44" alt="BaoGate">
+    <p id="boot-text" role="status">正在检查会话…</p>
+    <button type="button" id="retry" hidden>重新连接</button>
+  </div>
+  <main id="auth" class="center" hidden>
+    <section class="signin" aria-labelledby="auth-title">
+      <div class="brand-panel">
+        <div class="brand"><img src="/static/mark.svg" width="36" height="36" alt="">BaoGate</div>
+        <svg class="gate" viewBox="0 0 370 334" fill="none" aria-hidden="true">
+          <g stroke="#7899ff" stroke-width="1.25">
+            <path d="M14 354V208A171 171 0 0 1 356 208V354" opacity=".22"/>
+            <path d="M31 354V208A154 154 0 0 1 339 208V354" opacity=".42"/>
+            <path d="M48 354V208A137 137 0 0 1 322 208V354" opacity=".58"/>
+            <path d="M65 354V208A120 120 0 0 1 305 208V354" opacity=".75"/>
+            <path d="M82 354V208A103 103 0 0 1 288 208V354"/>
+            <path d="M99 354V208A86 86 0 0 1 271 208V354"/>
+            <path d="M116 354V208A69 69 0 0 1 254 208V354" stroke="#b5c7ff"/>
+            <path d="M133 354V208A52 52 0 0 1 237 208V354" stroke="#e3ebff"/>
+          </g>
+          <g stroke="#a3f3e0" stroke-width="2.5" stroke-linecap="round">
+            <path d="M48 264v-56a137 137 0 0 1 40-97m234 137v106"/>
+            <path d="M288 287v-79a103 103 0 0 0-103-103"/>
+            <path d="M116 354V208a69 69 0 0 1 20-49"/>
+            <path d="M185 354V228"/>
+          </g>
+          <g fill="#a3f3e0" stroke="#173681" stroke-width="2">
+            <circle cx="48" cy="264" r="5"/><circle cx="88" cy="111" r="5"/>
+            <circle cx="322" cy="248" r="5"/><circle cx="288" cy="287" r="5"/>
+            <circle cx="185" cy="105" r="5"/><circle cx="136" cy="159" r="5"/>
+          </g>
+          <circle cx="185" cy="213" r="15" stroke="#a3f3e0" stroke-width="2.5"/>
+          <circle cx="185" cy="213" r="5" fill="#a3f3e0"/>
+        </svg>
+      </div>
+      <form id="auth-form" method="post">
+        <h1 id="auth-title">管理员登录</h1>
+        <p id="auth-desc"></p>
+        <div id="code-wrap" hidden>
+          <label for="code">一次性设置码</label>
+          <input id="code" type="text" maxlength="1024" spellcheck="false" autocapitalize="none" autocomplete="off" placeholder="粘贴部署时生成的设置码">
+        </div>
+        <div id="auth-error" class="notice trouble" role="alert" hidden></div>
+        <button id="passkey" class="primary" type="submit" disabled><span data-icon="key"></span><span id="auth-cta">登录</span></button>
+        <p class="help" id="auth-help"></p>
+      </form>
+    </section>
+  </main>
+  <div id="app" hidden>
+    <header class="top">
+      <div class="wrap">
+        <div class="brand"><img src="/static/mark.svg" width="32" height="32" alt="">BaoGate</div>
+        <nav aria-label="主导航">
+          <button id="nav-devices" type="button" aria-current="page"><span data-icon="devices"></span>设备管理</button>
+          <button id="nav-events" type="button"><span data-icon="history"></span>操作记录</button>
+        </nav>
+        <div class="session">
+          <span id="health" class="state" role="status">检查签发服务中</span>
+          <button type="button" id="logout" aria-label="退出登录" title="退出登录"><span data-icon="exit"></span><span class="logout-label">退出</span></button>
+        </div>
+      </div>
+    </header>
+    <main class="wrap body">
+      <div class="heading">
+        <h1 id="heading" tabindex="-1">设备管理</h1>
+        <div class="sync">
+          <span id="sync-at"></span>
+          <button type="button" id="refresh"><span data-icon="refresh"></span>刷新</button>
+        </div>
+      </div>
+      <p id="service-note" class="notice" hidden>签发服务尚未就绪，暂时无法签发新的 SSH 证书。请检查 OpenBao 的服务状态和授权。</p>
+      <p id="app-error" class="notice trouble" role="alert" hidden></p>
+      <section id="devices" aria-label="设备列表">
+        <div class="toolbar">
+          <div id="filters" role="group" aria-label="按设备状态筛选">
+            <button type="button" data-filter="all" aria-pressed="true">全部<span></span></button>
+            <button type="button" data-filter="pending" aria-pressed="false">待审批<span></span></button>
+            <button type="button" data-filter="active" aria-pressed="false">已启用<span></span></button>
+            <button type="button" data-filter="other" aria-pressed="false">其他<span></span></button>
+          </div>
+          <div class="search-tools">
+            <label class="search"><span data-icon="search"></span>
+              <input id="query" aria-label="搜索设备名称、平台或地址" type="search" maxlength="128" autocomplete="off" placeholder="搜索设备、平台或地址">
+            </label>
+            <select id="mode" aria-label="接入角色">
+              <option value="">所有角色</option>
+              <option value="client">客户端</option>
+              <option value="target">目标主机</option>
+              <option value="both">双向设备</option>
+            </select>
+          </div>
+        </div>
+        <div class="panel">
+          <table aria-label="设备与访问权限">
+            <thead><tr>
+              <th scope="col">设备名称</th><th scope="col">角色</th><th scope="col">SSH 地址</th>
+              <th scope="col">状态</th><th scope="col">最近活动</th><th scope="col">操作</th>
+            </tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <div id="no-devices" class="empty" hidden></div>
+        </div>
+      </section>
+      <section id="events" class="panel" aria-label="操作记录" hidden>
+        <ol id="event-list"></ol>
+        <div id="no-events" class="empty" hidden></div>
+      </section>
+      <footer class="footer">
+        <span id="summary" role="status"></span>
+        <span id="mobile-sync"></span>
+      </footer>
+    </main>
+  </div>
+  <dialog id="drawer" aria-labelledby="detail-title">
+    <div class="drawer-head">
+      <h2 id="detail-title"></h2>
+      <button type="button" id="close" aria-label="关闭详情" title="关闭"><span data-icon="close"></span></button>
+    </div>
+    <form id="device-form">
+      <div id="detail"></div>
+      <div id="drawer-foot">
+        <p id="detail-error" role="alert" class="notice trouble" hidden></p>
+        <div id="actions"></div>
+      </div>
+    </form>
+  </dialog>
+  <p id="toast" role="status"></p>
+</body>
+</html>
