@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Home Portal</title>
+  <style>
+    :root { --bg:#f7f8fa; --card:#fff; --line:#e5e7eb; --text:#18181b; --muted:#71717a; --accent:#2553d6; --core:#0f766e; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 40px 20px; background: var(--bg); color: var(--text); font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+    main { max-width: 820px; margin: 0 auto; }
+    h1 { margin: 0 0 8px; font-size: 26px; }
+    .sub { margin: 0 0 28px; color: var(--muted); font-size: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; }
+    .card { display: block; padding: 18px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; text-decoration: none; color: inherit; transition: border-color .15s, transform .15s; }
+    .card:hover { border-color: var(--accent); transform: translateY(-2px); }
+    .card.core { border-color: #cbd5e1; }
+    .badge { display: inline-block; margin-bottom: 8px; padding: 2px 8px; border-radius: 999px; font-size: 11px; color: var(--core); background: #f0fdfa; border: 1px solid #99f6e4; }
+    .card h2 { margin: 0 0 6px; font-size: 16px; }
+    .card p { margin: 0 0 10px; font-size: 13px; color: var(--muted); line-height: 1.5; }
+    .card code { font-size: 12px; color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>家里的服务，一站直达</h1>
+    <p class="sub">受信任核心内网视图（含 OpenBao 与 BaoGate 管理入口）</p>
+    <div class="grid">
+      <a class="card" href="https://nas.home.example.com">
+        <h2>NAS 管理</h2>
+        <p>管理文件、存储空间与家庭设备。</p>
+        <code>nas.home.example.com</code>
+      </a>
+      <a class="card" href="https://vault.home.example.com">
+        <h2>密码管理</h2>
+        <p>集中保存日常网站密码与登录信息。</p>
+        <code>vault.home.example.com</code>
+      </a>
+      <a class="card core" href="https://bao.home.example.com/ui/">
+        <span class="badge">受信任内网专属</span>
+        <h2>OpenBao</h2>
+        <p>管理家庭机密凭据与内部 SSH CA。</p>
+        <code>bao.home.example.com/ui/</code>
+      </a>
+      <a class="card core" href="https://devices.home.example.com">
+        <span class="badge">受信任内网专属</span>
+        <h2>设备与访问管理（BaoGate）</h2>
+        <p>审批多端设备、管理方向权限与签发流水。</p>
+        <code>devices.home.example.com</code>
+      </a>
+    </div>
+  </main>
+</body>
+</html>

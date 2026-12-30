@@ -10,6 +10,7 @@ The [Linux deployment guide](docs/standalone.md) covers a new OpenBao 2.7.3 inst
 
 - **Existing OpenBao** can provide [single sign-on](docs/oidc.md) using authorization code flow with PKCE. An assigned administrator can sign in from any trusted browser that can reach the gateway. No administrator device enrollment is required.
 - **Standalone sites** can register a single administrator passkey. The initial code expires after four hours. See [offline passkey recovery](docs/recovery.md) for loss of that authenticator.
+- **Homelab reference stack (ZH)** — see [examples/homelab](examples/homelab/README.md) for a phased home-network setup combining a private mesh VPN, a wildcard DNS-01 HTTPS reverse proxy with hidden admin portal cards, an isolated OpenBao instance, and BaoGate.
 
 This is an early single-site implementation. Test with noncritical hosts first. Keep an independent recovery path. Review the [trust boundaries](SECURITY.md) before deploying.
 

@@ -1,0 +1,71 @@
+# 家庭网络统一网关 + 独立 OpenBao（零宿主机端口暴露）最小参考编排
+#
+# 使用前请完成：
+# 1. 将下方 192.168.10.10 替换为你的 NAS 局域网 IP（避免 0.0.0.0 暴露到无关网卡）
+# 2. 准备好 ACME DNS-01 签发的通配证书：./tls/fullchain.pem 与 ./tls/privkey.pem
+# 3. 准备好 OpenBao 内部自签 TLS 证书：./openbao/tls/server.crt 与 ./openbao/tls/server.key
+# 4. 在 ./nginx/home-gateway.conf 中替换域名、网段与各后端服务地址
+#
+# 注意：
+# - 若你选择 BaoGate 仓库自带的内置 OpenBao 独立方案，请直接使用 docs/standalone.md 的 deploy/site.py，
+#   无需重复启动下方 openbao 服务。
+# - 本文件故意不向宿主机暴露 OpenBao 的 8200 端口，所有访问必须经过 gateway 的来源白名单与 TLS。
+
+services:
+  gateway:
+    image: nginx:1.30-alpine
+    restart: unless-stopped
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m
+    ports:
+      # 仅绑定在 NAS 受信任局域网 IP（私有组网通过 NAS 子网转发进入该地址）
+      - "192.168.10.10:443:8443"
+    volumes:
+      - ./nginx/home-gateway.conf:/etc/nginx/nginx.conf:ro
+      - ./tls:/tls:ro
+      - ./openbao/tls/server.crt:/tls/openbao-ca.crt:ro
+      - ./portal:/srv/portal:ro
+    networks:
+      - edge
+      - internal_vault
+    depends_on:
+      - openbao
+
+  openbao:
+    image: ghcr.io/openbao/openbao:2.7.3
+    restart: unless-stopped
+    user: "100:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m
+    entrypoint: ["bao"]
+    command: ["server", "-config=/etc/bao/config.hcl"]
+    environment:
+      BAO_ADDR: "https://openbao:8200"
+      BAO_CACERT: "/etc/bao/tls/server.crt"
+      HOME: "/tmp"
+    # 故意不配置 ports:，绝不向宿主机网卡暴露 8200
+    volumes:
+      - ./openbao/config.hcl:/etc/bao/config.hcl:ro
+      - ./openbao/backup-policy.hcl:/etc/bao/backup-policy.hcl:ro
+      - ./openbao/tls:/etc/bao/tls:ro
+      - ./openbao/data:/openbao/data
+    networks:
+      - internal_vault
+
+networks:
+  # 面向统一网关对外发布与转发普通局域网服务
+  edge: {}
+  # 严格内部隔离网络（无外网出口），仅 gateway 与 openbao 互通
+  internal_vault:
+    internal: true
